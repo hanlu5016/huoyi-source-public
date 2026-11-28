@@ -22,7 +22,13 @@ names = ['ANDROID_KEYSTORE_BASE64', 'ANDROID_KEYSTORE_PASSWORD',
          'ANDROID_KEY_ALIAS', 'ANDROID_KEY_PASSWORD']
 values = [os.environ.get(name, '') for name in names]
 if not all(values):
-    raise SystemExit('Android 签名需要同时配置全部四个 Secrets。')
+    # 没配固定签名就用 debug 签名出包：Gradle 侧 key.properties
+    # 不存在时 release 本来就退 debug 签名（火蚁旧线每轮签名都
+    # 是这样轮换的，装前先卸旧版）。这里只清掉可能残留的
+    # key.properties，不拦构建。
+    properties_file.unlink(missing_ok=True)
+    print('未配固定签名，用 debug 签名出预览包。')
+    raise SystemExit(0)
 try:
     data = base64.b64decode(''.join(values[0].split()), validate=True)
 except ValueError:
