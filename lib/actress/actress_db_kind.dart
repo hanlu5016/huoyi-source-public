@@ -1,0 +1,141 @@
+// 数据库文件按内容识别（2026-11-28，统一导入口）：数据库管理
+// 页只留一个「导入数据库」入口，选完文件后软件自己认类型——
+// 站点库认 station_meta 里的格式标记，合并库（女优库＋磁力同
+// 表合一）认 schema_meta 里的 format='actress_library' 标记，
+// 磁力库认磁力链接标记，女优库认 videos/actresses 表，其余认
+// 不出。识别是流式扫一遍解压后的文本：只记布尔标记、不留数
+// 据，大文件也不占内存；文件损坏解不开时在这一步就抛错，不
+// 等导到一半才炸。
+
+import 'dart:async';
+import 'dart:io';
+
+import '../byte_line_stream.dart';
+
+/// 识别出的数据库文件类型。
+enum ActressDbFileKind {
+  /// 站点库：含 station_meta 表与 moyi-station-library 格式标记。
+  station,
+
+  /// 女优库：女优库格式（videos/actresses 等表），整库替换导入。
+  /// 合并库（自带 schema_meta 的 format='actress_library' 标记、
+  /// 磁力行与 http 行同表）也归这一类——它就是整库，磁力随作品
+  /// 进库，不走磁力并存合并路。三段整份文件（另带站点段）带这
+  /// 个标记时同归这一类，站点段导入时整段跳过。
+  actress,
+
+  /// 磁力分类库：女优库格式且播放地址是磁力链接，并存合并导入。
+  magnet,
+
+  /// 认不出：不是上面三种。
+  unknown,
+}
+
+/// 站点库格式标记：站点库生成脚本写进 station_meta 的 format
+/// 值，三种库里只有站点库有。
+const actressDbStationMarker = 'moyi-station-library';
+
+/// 磁力链接标记：磁力库的播放地址以 magnet:?xt=urn:btih: 开头；
+/// 女优库的播放地址是 http 直链，全文不会出现这个串。
+const actressDbMagnetMarker = 'magnet:?xt=urn:btih:';
+
+/// 合并库格式标记：合并库（女优库 v4＋磁力同表合一）在
+/// schema_meta 表里写 format='actress_library'，.dump 导出后
+/// 就是一行 INSERT INTO schema_meta ... 'actress_library'。
+/// 独立磁力库与 v3 女优库都没有 schema_meta 这张表（兼容核对
+/// 批 2026-11-28 实查），所以认这一档不会误伤现行两份文件；
+/// 合并库里有大量磁力行，这一档必须排在磁力判定之前，否则
+/// 合并库会被误判成磁力库走并存合并路（新装拒收、老库更新行
+/// 被并存口径压掉）。
+const actressDbMergedLibraryMarker = 'actress_library';
+
+/// schema_meta 表名：合并库格式标记只认写在这张表里的，散落
+/// 在别处（如作品标题）的同名字串不算。
+const actressDbSchemaMetaTable = 'schema_meta';
+
+/// 识别一个 .sql / .sql.gz 文件是哪种库（流式扫内容）。
+///
+/// gzip 按内容魔数与后缀双认（后缀丢了也认）。[onProgress] 按
+/// 已读的原始文件字节报进度（0..1）。解压或解码失败（文件损
+/// 坏/没下完）时抛 [FormatException] 或 [FileSystemException]，
+/// 由调用方翻成中文损坏口径，识别这一步不吞错。
+Future<ActressDbFileKind> detectActressDbFileKind(
+  String filePath, {
+  void Function(double fraction)? onProgress,
+}) async {
+  final file = File(filePath);
+  final totalBytes = await file.length();
+  final header = await _readHeaderBytes(file);
+  final lower = filePath.toLowerCase();
+  final gz =
+      lower.endsWith('.gz') ||
+      (header.length >= 2 && header[0] == 0x1f && header[1] == 0x8b);
+  var readBytes = 0;
+  var sawStation = false;
+  var sawMagnet = false;
+  var sawActressSchema = false;
+  var sawMergedLibrary = false;
+  Stream<List<int>> source = file.openRead().map((chunk) {
+    readBytes += chunk.length;
+    if (onProgress != null && totalBytes > 0) {
+      onProgress(readBytes / totalBytes);
+    }
+    return chunk;
+  });
+  if (gz) source = source.transform(gzip.decoder);
+  // 按行扫：三个标记都不含换行，不会跨行，逐行 contains 即可。
+  // 切行解码走字节层（byteLines），不依赖跨块解码状态，理由见
+  // byte_line_stream.dart 文件头（导入解码边界 bug 修复）。
+  final lines = byteLines(source);
+  await for (final line in lines) {
+    if (!sawStation && line.contains(actressDbStationMarker)) {
+      sawStation = true;
+    }
+    if (!sawMagnet && line.contains(actressDbMagnetMarker)) {
+      sawMagnet = true;
+    }
+    if (!sawActressSchema &&
+        (line.contains('CREATE TABLE videos') ||
+            line.contains('CREATE TABLE actresses') ||
+            line.contains('INSERT INTO videos') ||
+            line.contains('INSERT INTO actresses'))) {
+      sawActressSchema = true;
+    }
+    // 合并库档：同一行同时含 schema_meta 表名与 actress_library
+    // 值才算（.dump 一行一条 INSERT，format 行必然同行出现）；
+    // 只认写在这张表里的标记，别处出现的同名字串不算。
+    if (!sawMergedLibrary &&
+        line.contains(actressDbSchemaMetaTable) &&
+        line.contains(actressDbMergedLibraryMarker)) {
+      sawMergedLibrary = true;
+    }
+    // 合并标记认到就可以停：它压过其余三种标记（三段整份文件
+    // 里站点段、磁力行再齐全也改变不了结论），继续扫只是白读
+    // 大文件。站点标记不许早停——三段文件里站点段可能排在合
+    // 并标记之前，早停会把整份文件误判成站点库。
+    if (sawMergedLibrary) break;
+  }
+  // 合并档优先于站点判定（双边通用口径，2026-11-28）：三段整
+  // 份文件（站点段＋演员段＋磁力段）只要带 schema_meta 的
+  // actress_library 合并标记，就是女优库——走女优库整库导入
+  // 路，站点段在导入时整段跳过；判成站点库会撞站点库自己的
+  // 格式/签名校验被整单拒收。纯站点库没有 schema_meta 这张
+  // 表，这一档不会误伤它（站点库判定有用例钉住）。
+  if (sawMergedLibrary) return ActressDbFileKind.actress;
+  if (sawStation) return ActressDbFileKind.station;
+  // 磁力库必须先是女优库格式（有表结构），再带磁力链接标记；
+  // 只有一个磁力链接的杂文件不算磁力库，归认不出。
+  if (sawMagnet && sawActressSchema) return ActressDbFileKind.magnet;
+  if (sawActressSchema) return ActressDbFileKind.actress;
+  return ActressDbFileKind.unknown;
+}
+
+Future<List<int>> _readHeaderBytes(File file) async {
+  if (!await file.exists()) return const [];
+  final raf = await file.open();
+  try {
+    return await raf.read(2);
+  } finally {
+    await raf.close();
+  }
+}
