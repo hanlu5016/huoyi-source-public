@@ -1,19 +1,19 @@
-// 本地 .db 挂载兜底对齐凡人（2026-11-29 用户令「本地数据库
-// db 挂载兜底也没有，看看凡人修仙那边怎么做的」）验收：
-// 1. 绑定阶梯只读路：写探针没过（未绑定）时，probeDbDirForRead
-//    仍能探到 MYTV/db；探不到且缺权限时带 needsPermission。
-// 2. 兜底扫描不再被「未绑定」一票否决：未绑定＋只读可达＋有
-//    合格 .db → 挑出候选；未绑定＋探不到＋缺权限 → 回 null 且
-//    openFallbackBlockedNote 给出中文引导；非权限原因回 null
-//    时引导为空（不许乱报缺权限）。
-// 3. 已绑定原路不坏：绑定成功照样挑出候选。
-// 4. 名单页：被权限挡住时出「被挡条」（引导＋去授权＋重新
-//    检测），普通未导入仍是原单行细条。
-// 5. 数据库管理页：未导入空态补 .db 外置路指路（MYTV/db），
-//    不再只字不提 .db。
+// 女优库只认导入版＋挂载库接住外置 .db（2026-11-29 晚定
+// 版收口）验收：
+// 1. 绑定阶梯只读路（挂载扫描复用）：写探针没过（未绑定）
+//    时，probeDbDirForRead 仍能探到 MYTV/db；探不到且缺权
+//    限时带 needsPermission。
+// 2. 没导入＋MYTV/db 旁置合法 .db：女优库不开——重读报
+//    「还没有导入数据库」、取数抛 ActressNoExternalDb-
+//    Exception，绝不把旁置 .db 绑成女优库全功能直读。
+// 3. 名单页未导入呈现：只有原单行细条，没有「被权限挡住」
+//    的兜底被挡条（该呈现随兜底直读一并收口）。
+// 4. 数据库管理页未导入空态：单态文案＋挂载库指路与挂载
+//    区在位（外置 .db 改走挂载库简易浏览）。
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:moyi/actress/actress_database.dart';
 import 'package:moyi/actress/actress_db_info.dart';
@@ -21,7 +21,10 @@ import 'package:moyi/actress/actress_db_manage_page.dart';
 import 'package:moyi/actress/actress_list_page.dart';
 import 'package:moyi/actress/actress_mytv_bind.dart';
 import 'package:moyi/actress/actress_sql_import_controller.dart';
+import 'package:moyi/actress/actress_working_db.dart';
+import 'package:moyi/actress/mounted_library.dart';
 import 'package:moyi/local_store.dart';
+import 'package:path/path.dart' as path;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 // ignore: implementation_imports
@@ -32,7 +35,8 @@ import 'fixtures.dart';
 
 /// 假 sqflite 后端（与 database_closed 回归测同款）：结构探针
 /// 问什么表都答视频库三件套，schema_meta 问 format 答合并库
-/// 标记；真文件只作目录扫描的占位（大小 > 0 即可）。
+/// 标记；真文件只作目录扫描的占位（大小 > 0 即可）。装它
+/// 是为了让「万一又偷偷开旁置库」能开成功、被断言抓现行。
 class _FakeBackend {
   final Set<int> _openIds = {};
   var _nextId = 0;
@@ -107,10 +111,8 @@ ActressMytvBind _unboundBind({
   );
 }
 
-/// 名单页替身库：重读恒报「还没有导入数据库」，被挡引导可调。
+/// 名单页替身库：重读恒报「还没有导入数据库」。
 class _NoDbFakeDatabase extends MemoryActressDatabase {
-  String? blockedNote;
-
   @override
   Future<({bool reloaded, String? error})> reloadIfChanged({
     bool force = false,
@@ -118,9 +120,6 @@ class _NoDbFakeDatabase extends MemoryActressDatabase {
     reloaded: false,
     error: '还没有导入数据库：请在设置里导入 .sql 数据库',
   );
-
-  @override
-  String? get openFallbackBlockedNote => blockedNote;
 }
 
 Future<LocalStore> _makeStore() async {
@@ -145,7 +144,9 @@ Future<void> _settleUntil(
 }
 
 void main() {
-  group('绑定只读探查（阶梯只读路）', () {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  group('绑定只读探查（挂载扫描复用的阶梯只读路）', () {
     late Directory temp;
     late Directory docs;
     late Directory ext;
@@ -187,128 +188,75 @@ void main() {
     });
   });
 
-  group('兜底扫描（未绑定不再一票否决）', () {
+  group('没导入时旁置 .db 不冒充女优库（定版收口）', () {
     late Directory temp;
     late Directory docs;
     late Directory ext;
-    late _FakeBackend backend;
 
-    setUp(() {
+    setUp(() async {
       temp = Directory.systemTemp.createTempSync();
       addTearDown(() => temp.deleteSync(recursive: true));
       docs = Directory('${temp.path}/docs')..createSync();
       ext = Directory('${temp.path}/ext')..createSync();
-      backend = _FakeBackend();
-      databaseFactory = buildDatabaseFactory(invokeMethod: backend.invoke);
+      // 工作库目录（documents）空着＝没导入；旁置合法 .db
+      // 放在 MYTV/db 里（旧兜底正是挑它）。
+      final dbDir = Directory('${ext.path}/MYTV/db')
+        ..createSync(recursive: true);
+      File('${dbDir.path}/女优库.db').writeAsStringSync('fake-db-bytes');
+      const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathProvider, (call) async {
+        switch (call.method) {
+          case 'getApplicationDocumentsDirectory':
+            return docs.path;
+          case 'getExternalStorageDirectory':
+            return '${ext.path}/Android/data/com.seku.huoyi/files';
+          case 'getTemporaryDirectory':
+            return docs.path;
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathProvider, null);
+      });
+      databaseFactory = buildDatabaseFactory(
+        invokeMethod: _FakeBackend().invoke,
+      );
+      await SqfliteActressDatabase.instance.close();
     });
 
     tearDown(() async {
-      SqfliteActressDatabase.instance.mytvBindProvider =
-          () => ActressMytvBind.instance;
       await SqfliteActressDatabase.instance.close();
       databaseFactory = null;
     });
 
-    test('未绑定＋只读可达＋有合格 .db：挑出候选、不报被挡', () async {
-      final dbDir = Directory('${ext.path}/MYTV/db')
-        ..createSync(recursive: true);
-      File('${dbDir.path}/女优库.db').writeAsStringSync('fake-db-bytes');
-      SqfliteActressDatabase.instance.mytvBindProvider = () =>
-          _unboundBind(ext: ext, docs: docs, granted: false);
-      final picked = await SqfliteActressDatabase.instance
-          .localFallbackDbPath();
-      expect(picked, '${dbDir.path}/女优库.db');
-      expect(
-        SqfliteActressDatabase.instance.openFallbackBlockedNote,
-        isNull,
-      );
+    test('工作库路径落在空目录（没导入）', () async {
+      final working = await actressWorkingDbPath();
+      expect(working, path.join(docs.path, actressWorkingDbFileName));
+      expect(File(working).existsSync(), isFalse);
     });
 
-    test('未绑定＋探不到目录＋缺权限：回空且给出中文引导', () async {
-      SqfliteActressDatabase.instance.mytvBindProvider = () =>
-          _unboundBind(ext: ext, docs: docs, granted: false);
-      final picked = await SqfliteActressDatabase.instance
-          .localFallbackDbPath();
-      expect(picked, isNull);
-      final note = SqfliteActressDatabase.instance.openFallbackBlockedNote;
-      expect(note, isNotNull);
-      expect(note, contains('所有文件访问权限'));
-      expect(note, contains('重新检测'));
+    test('重读报「还没有导入数据库」、不绑旁置库', () async {
+      final reload = await SqfliteActressDatabase.instance.reloadIfChanged(
+        force: true,
+      );
+      expect(reload.error, isNotNull);
+      expect(reload.error, contains('还没有导入数据库'));
     });
 
-    test('未绑定＋探不到目录＋非权限原因：回空、不乱报缺权限', () async {
-      SqfliteActressDatabase.instance.mytvBindProvider = () =>
-          _unboundBind(ext: ext, docs: docs, granted: true);
-      final picked = await SqfliteActressDatabase.instance
-          .localFallbackDbPath();
-      expect(picked, isNull);
-      expect(
-        SqfliteActressDatabase.instance.openFallbackBlockedNote,
-        isNull,
-      );
-    });
-
-    test('已绑定＋有合格 .db：原路照样挑出候选', () async {
-      final bind = ActressMytvBind(
-        externalRoot: () async => ext,
-        hasAllFilesAccess: () async => true,
-        documentsDir: () async => docs,
-      );
-      await bind.ensureBound();
-      File('${ext.path}/MYTV/db/女优库.db').writeAsStringSync('fake-db');
-      SqfliteActressDatabase.instance.mytvBindProvider = () => bind;
-      final picked = await SqfliteActressDatabase.instance
-          .localFallbackDbPath();
-      expect(picked, '${ext.path}/MYTV/db/女优库.db');
+    test('取数不出数：分类口回空（旁置库的分类一条不漏进来）', () async {
+      // mainCategoryFacets 是界面口：没库时回空列表是它的既有
+      // 口径；收口前这里会经兜底回出旁置库的分类，回空即证明
+      // 没绑。底层打开路径的抛错由上一条 reload 断言钉住。
+      final facets = await SqfliteActressDatabase.instance
+          .mainCategoryFacets();
+      expect(facets, isEmpty);
     });
   });
 
-  group('名单页未导入呈现（状态矩阵）', () {
-    testWidgets('被权限挡住：出被挡条（引导＋去授权＋重新检测）', (tester) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      final store = await _makeStore();
-      final db = _NoDbFakeDatabase()
-        ..blockedNote = 'MYTV/db 里的 .db 数据库要先给「所有文件访问权限」才能读到（测试）';
-      await tester.pumpWidget(
-        MaterialApp(
-          home: ActressListPage(
-            repository: FixtureRepository(),
-            store: store,
-            database: db,
-          ),
-        ),
-      );
-      await _settleUntil(
-        tester,
-        () => find
-            .byKey(const ValueKey('actress-list-fallback-blocked-strip'))
-            .evaluate()
-            .isNotEmpty,
-      );
-      expect(
-        find.byKey(const ValueKey('actress-list-fallback-blocked-strip')),
-        findsOneWidget,
-      );
-      expect(find.textContaining('所有文件访问权限'), findsWidgets);
-      expect(
-        find.byKey(const ValueKey('actress-list-fallback-grant')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('actress-list-fallback-recheck')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('actress-list-no-db-strip')),
-        findsNothing,
-      );
-      await tester.pumpWidget(const SizedBox.shrink());
-    });
-
-    testWidgets('普通未导入（没被挡）：仍是原单行细条', (tester) async {
+  group('名单页未导入呈现', () {
+    testWidgets('只有原单行细条、没有兜底被挡条', (tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
@@ -344,7 +292,7 @@ void main() {
   });
 
   group('数据库管理页未导入呈现', () {
-    testWidgets('空态补 .db 外置路指路（MYTV/db）', (tester) async {
+    testWidgets('单态空态＋挂载库指路与挂载区', (tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
@@ -360,16 +308,25 @@ void main() {
             controller: controller,
             infoLoader: (_) async => const ActressDbInfo(exists: false),
             metaLoader: () async => null,
+            mountScanLoader: () async => const MountedScanResult(
+              candidates: [],
+              needsPermission: false,
+              dirPath: '',
+            ),
           ),
         ),
       );
       await _settleUntil(
         tester,
-        () => find.textContaining('MYTV/db 文件夹').evaluate().isNotEmpty,
+        () => find.textContaining('还没有导入数据库').evaluate().isNotEmpty,
       );
       expect(find.textContaining('还没有导入数据库'), findsOneWidget);
-      expect(find.textContaining('MYTV/db 文件夹'), findsOneWidget);
-      expect(find.textContaining('自动只读使用它'), findsOneWidget);
+      expect(find.textContaining('「挂载库」里挂载'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('actress-db-manage-mount-section')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('自动只读使用它'), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
     });
   });

@@ -3,12 +3,15 @@ package moyi
 import io.flutter.embedding.android.FlutterActivity
 import android.app.UiModeManager
 import android.app.ActivityManager
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
 import android.os.Build
 import android.os.Bundle
 import android.os.BatteryManager
 import android.os.PowerManager
 import android.os.SystemClock
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -17,6 +20,7 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Rect
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.util.Rational
 import android.view.InputDevice
@@ -44,6 +48,17 @@ class MainActivity : FlutterActivity() {
     // takePending 通道取走，Flutter 侧按 kind 分流，不走插件安装。
     private val pendingJsonFiles = mutableListOf<Map<String, Any?>>()
     private var televisionMode = false
+
+    // 画中画布防状态（Dart 侧 configurePictureInPicture 下达）：
+    // armed=自动进窗开，宽高比按当前视频算，playing 决定小窗
+    // 动作按钮显示播放还是暂停。动作广播只在本应用内收发。
+    private var pipArmed = false
+    private var pipWidth = 16
+    private var pipHeight = 9
+    private var pipPlaying = false
+    private var pipReceiver: BroadcastReceiver? = null
+    private val pipActionPlay = "moyi.pip.PLAY"
+    private val pipActionPause = "moyi.pip.PAUSE"
 
     // 导出另存（saveFileToUserLocation）：系统保存框是异步的，
     // 先把通道回调与源文件路径挂起，等 onActivityResult 回来
@@ -179,6 +194,13 @@ class MainActivity : FlutterActivity() {
             window.isNavigationBarContrastEnforced = false
             window.isStatusBarContrastEnforced = false
         }
+        registerPictureInPictureReceiver()
+    }
+
+    override fun onDestroy() {
+        pipReceiver?.let { runCatching { unregisterReceiver(it) } }
+        pipReceiver = null
+        super.onDestroy()
     }
 
     override fun onResume() {
@@ -610,6 +632,15 @@ class MainActivity : FlutterActivity() {
                                 call.argument<Int>("bottom")
                             ))
                         }
+                        "configurePictureInPicture" -> {
+                            configurePictureInPicture(
+                                call.argument<Boolean>("enabled") ?: false,
+                                call.argument<Int>("width") ?: 16,
+                                call.argument<Int>("height") ?: 9,
+                                call.argument<Boolean>("playing") ?: false
+                            )
+                            result.success(null)
+                        }
                         else -> result.notImplemented()
                     }
                 }
@@ -697,19 +728,127 @@ class MainActivity : FlutterActivity() {
         if (!pictureInPictureSupported()) return pictureInPictureStatus()
         val safeWidth = width.coerceIn(1, 10000)
         val safeHeight = height.coerceIn(1, 10000)
+        pipWidth = safeWidth
+        pipHeight = safeHeight
         return runCatching {
-            val builder = PictureInPictureParams.Builder()
-            builder.setAspectRatio(Rational(safeWidth, safeHeight))
+            val builder = buildPictureInPictureParams(safeWidth, safeHeight, autoEnter = true)
             if (left != null && top != null && right != null && bottom != null &&
                 right > left && bottom > top) {
                 builder.setSourceRectHint(Rect(left, top, right, bottom))
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                builder.setAutoEnterEnabled(true)
-            }
             val entered = enterPictureInPictureMode(builder.build())
             pictureInPictureStatus() + ("requested" to entered)
         }.getOrElse { pictureInPictureStatus() }
+    }
+
+    // Dart 侧布防下达：记住自动进窗开关/宽高比/播放态，并提前把
+    // 参数交给系统（S 起靠 autoEnter 按 Home 自动进窗，S 以下靠
+    // onUserLeaveHint 兜底；播放态变化时重下达以翻小窗按钮图标）。
+    private fun configurePictureInPicture(
+        enabled: Boolean,
+        width: Int,
+        height: Int,
+        playing: Boolean
+    ) {
+        pipArmed = enabled
+        pipWidth = width.coerceIn(1, 10000)
+        pipHeight = height.coerceIn(1, 10000)
+        pipPlaying = playing
+        applyPictureInPictureParams()
+    }
+
+    private fun applyPictureInPictureParams() {
+        if (!pictureInPictureSupported()) return
+        runCatching {
+            setPictureInPictureParams(
+                buildPictureInPictureParams(pipWidth, pipHeight, autoEnter = pipArmed).build()
+            )
+        }
+    }
+
+    // 组装画中画参数：宽高比＋自动进窗（S 起）＋播放/暂停动作。
+    // 动作按当前播放态二选一：播着显示暂停、停着显示播放；
+    // 关闭与放大是系统自带的，不用自定义动作。
+    private fun buildPictureInPictureParams(
+        width: Int,
+        height: Int,
+        autoEnter: Boolean
+    ): PictureInPictureParams.Builder {
+        val builder = PictureInPictureParams.Builder()
+        builder.setAspectRatio(
+            Rational(width.coerceIn(1, 10000), height.coerceIn(1, 10000))
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(autoEnter)
+        }
+        builder.setActions(listOf(pipPlayPauseAction()))
+        return builder
+    }
+
+    private fun pipPlayPauseAction(): RemoteAction {
+        val action = if (pipPlaying) pipActionPause else pipActionPlay
+        val intent = Intent(action).setPackage(packageName)
+        val pendingIntent = PendingIntent.getBroadcast(
+            this,
+            if (pipPlaying) 1 else 0,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return RemoteAction(
+            Icon.createWithResource(
+                this,
+                if (pipPlaying) android.R.drawable.ic_media_pause
+                else android.R.drawable.ic_media_play
+            ),
+            if (pipPlaying) "暂停" else "播放",
+            if (pipPlaying) "暂停" else "播放",
+            pendingIntent
+        )
+    }
+
+    // 小窗动作广播接收：转回 Dart 通道 pictureInPictureAction，
+    // 由当前播放页按自身播放态决定切不切（政策层 pipActionNeedsToggle）。
+    private fun registerPictureInPictureReceiver() {
+        if (pipReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val action = when (intent?.action) {
+                    pipActionPlay -> "play"
+                    pipActionPause -> "pause"
+                    else -> return
+                }
+                deviceChannel?.invokeMethod(
+                    "pictureInPictureAction",
+                    mapOf("action" to action)
+                )
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(pipActionPlay)
+            addAction(pipActionPause)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(receiver, filter)
+        }
+        pipReceiver = receiver
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // S 以下没有 autoEnter：已布防且正在播时，按 Home 兜底进小窗。
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
+            pipArmed && pipPlaying && pictureInPictureSupported() &&
+            !isInPictureInPictureMode
+        ) {
+            runCatching {
+                enterPictureInPictureMode(
+                    buildPictureInPictureParams(pipWidth, pipHeight, autoEnter = false).build()
+                )
+            }
+        }
     }
 
     override fun onPictureInPictureModeChanged(

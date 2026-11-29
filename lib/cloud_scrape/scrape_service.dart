@@ -18,6 +18,8 @@ class ScrapeItemRef {
     required this.key,
     required this.fileName,
     required this.providerId,
+    this.isFolder = false,
+    this.folderId = '',
   });
 
   /// 条目 id（与 Drama.id 对齐）。
@@ -26,6 +28,13 @@ class ScrapeItemRef {
 
   /// 网盘 provider id（pan115/quark/baidu/aliyun/yun139，可空）。
   final String providerId;
+
+  /// 是文件夹行（文件夹不参与未识别广告处置）。
+  final bool isFolder;
+
+  /// 所在文件夹 id（发现环节按页带入；屏内喂入可空）。
+  /// 只作移动日志的原位置记账用。
+  final String folderId;
 }
 
 class CloudScrapeService {

@@ -14,6 +14,11 @@ import 'models.dart';
 ///
 /// 标题里可接受无分隔符的写法（如 SSIS123）；站源 id 里只认带分隔符
 /// 的写法，避免把网址、哈希里的字母数字串误认成番号。
+///
+/// 两类特殊形（2026-11-29 收口）：Tokyo-hot 的 n 号（Tokyo-hot
+/// n0999 → N0999，不许把品牌后段截成 HOT-0999）；两位数字番号
+/// （CWPBD-07 类，护栏严于标准形：连字符必备、两端干净、停用
+/// 词同表，且排在标准形之后，不翻转 3 位以上的既有结果）。
 String? extractAvId({
   required String title,
   String id = '',
@@ -78,11 +83,50 @@ String? _extractAvIdFromText(String text, {required bool requireSeparator}) {
     if (!_hasCleanBounds(text, match)) continue;
     final prefix = match.group(1)!.toUpperCase();
     if (_avIdStopPrefixes.contains(prefix)) continue;
+    // Tokyo-hot 的品牌后段不是厂牌：Tokyo hot 0999 这类无 n
+    // 写法不许截成 HOT-0999（有 n 的写法走下面 Tokyo-hot 段）。
+    if (prefix == 'HOT' && _inTokyoHotContext(text, match.start)) continue;
     final number = match.group(2)!;
     if (requireSeparator && !_matchHasSeparator(match)) continue;
     return '$prefix-$number';
   }
+  // Tokyo-hot：认 n 号原形（N0999）。排在标准形之后——双码
+  // 同题时标准形优先的既有结果不翻转；标准形对 n 形写法本就
+  // 提不出（实测全 null），本段只补这个空。
+  final tokyoHot = RegExp(
+    r'tokyo[-\s_]?hot\]?[-\s_]+(n\d{3,4})',
+    caseSensitive: false,
+  ).allMatches(text);
+  for (final match in tokyoHot) {
+    if (!_hasCleanBounds(text, match)) continue;
+    return match.group(1)!.toUpperCase();
+  }
+  // 两位数字形：CWPBD-07、CWPBD-09。护栏严于标准形——连字
+  // 符必备（不认空格/下划线/无分隔）、两端干净、停用词同
+  // 表；排在全序最后，标题里有 3 位以上番号时既有结果优先。
+  final twoDigit = RegExp(
+    r'([a-z]{2,7})-(\d{2})',
+    caseSensitive: false,
+  ).allMatches(text);
+  for (final match in twoDigit) {
+    if (!_hasCleanBounds(text, match)) continue;
+    final prefix = match.group(1)!.toUpperCase();
+    if (_avIdStopPrefixes.contains(prefix)) continue;
+    if (prefix == 'HOT' && _inTokyoHotContext(text, match.start)) continue;
+    return '$prefix-${match.group(2)}';
+  }
   return null;
+}
+
+/// 匹配点之前紧贴着 Tokyo-hot 品牌语境（去掉尾部的分隔符后
+/// 以 TOKYO 结尾）：此时 HOT 是品牌后段、不是厂牌前缀。
+bool _inTokyoHotContext(String text, int matchStart) {
+  if (matchStart <= 0) return false;
+  final before = text
+      .substring(0, matchStart)
+      .toUpperCase()
+      .replaceAll(RegExp(r'[-_\s]+$'), '');
+  return before.endsWith('TOKYO');
 }
 
 /// 匹配两端不能紧贴字母或数字，避免从长串里截一段误认。

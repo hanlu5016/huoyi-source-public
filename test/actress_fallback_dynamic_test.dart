@@ -7,7 +7,8 @@
 //    分类名集合筛人；
 // 3. mainCategoryFacets 按当前库现算（内存库口径）；
 // 4. .sql 导入失败 → 控制器回调 onImportFailed（页面据此
-//    重开数据库落本地兜底）；成功/取消不调。
+//    重开数据库刷新状态；2026-11-29 定版后不再落外置兜底，
+//    失败就停在未导入空态＋失败原因）；成功/取消不调。
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:moyi/actress/actress_database.dart';
@@ -195,7 +196,7 @@ void main() {
     });
   });
 
-  group('导入失败落兜底（控制器回调）', () {
+  group('导入失败回调（控制器）', () {
     test('导入失败调 onImportFailed、成功不调', () async {
       var failedCalls = 0;
       final controller = ActressDbTaskController();

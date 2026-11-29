@@ -102,19 +102,21 @@ bool avCodeKeysOverlap(String a, String b) {
   return avCodeMatchKeys(b).any(keysA.contains);
 }
 
-/// 还原带横杠的正番号写法（001hmnf-071 → HMNF-071）：序号前缀
-/// 剥离后按「字母段-数字段（去多余前导零）」拼回。没有可剥的
-/// 序号前缀、或剥后不像「字母+数字」番号时回 null——供 vod_id
-/// 原始形 LIKE 与按番号反查的候选集补形用。数字段全为零等异常
-/// 形不拼（回 null），不造假番号。
+/// 还原带横杠的正番号写法（001hmnf-071 → HMNF-071）：按原串
+/// 切掉打头的序号数字段，余下部分原样保留——横杠位置与数字
+/// 前导零都不动（016dht-0282 → DHT-0282，不是 DHT-282），
+/// 这样才能和库存 vod_id 的原始写法对上。没有可剥的序号前
+/// 缀、或余下部分与原番号规范键不一致时回 null——供 vod_id
+/// 原始形 LIKE 与按番号反查的候选集补形用，只加候选不删候选。
 String? avCodeBareForm(String code) {
-  final cleaned = code.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
-  if (cleaned.isEmpty) return null;
-  final stripped = avCodeStripSerialPrefix(cleaned);
-  if (stripped == cleaned) return null;
-  final match = RegExp(r'^([A-Z]+)0*(\d+)$').firstMatch(stripped);
+  final upper = code.trim().toUpperCase();
+  final match = RegExp(
+    r'^\d{2,4}([A-Z][A-Z0-9]*[-_ ]?[0-9][A-Z0-9\-_ ]*)$',
+  ).firstMatch(upper);
   if (match == null) return null;
-  return '${match.group(1)}-${match.group(2)}';
+  final bare = match.group(1)!.replaceAll('_', '-').replaceAll(' ', '-');
+  if (canonicalAvCodeKey(bare) != canonicalAvCodeKey(upper)) return null;
+  return bare;
 }
 
 /// 搜索框里的番号键：输入像番号时返回正番号规范键，否则 null。
@@ -127,6 +129,36 @@ String? actressCodeQueryKey(String query) {
   if (!RegExp(r'[A-Z]').hasMatch(key)) return null;
   if (!RegExp(r'[0-9]').hasMatch(key)) return null;
   return key;
+}
+
+/// 一段文本是不是磁力哈希串本身：`magnet-<32~40 位十六进制>`
+/// （磁力合并造的合成主键形态）、`magnet:?xt=...` 链接原文、
+/// 或纯 32~40 位十六进制哈希。这类串是机器键、不是人看的
+/// 名字，任何界面都不许拿它当标题/番号显示（2026-11-29
+/// 用户铁律「标题不应该要磁力做标题」）。
+bool isMagnetHashText(String text) {
+  final value = text.trim();
+  if (value.isEmpty) return false;
+  if (value.toLowerCase().startsWith('magnet:?')) return true;
+  if (RegExp(r'^magnet-[0-9a-f]{16,}$', caseSensitive: false).hasMatch(value)) {
+    return true;
+  }
+  if (RegExp(r'^[0-9a-f]{32,40}$', caseSensitive: false).hasMatch(value)) {
+    return true;
+  }
+  return false;
+}
+
+/// 显示名清洗（磁力作品铁律）：优先级钉死——真标题 → 真番
+/// 号（[code] 不是哈希时）→ 中性占位「未命名作品」；标题或
+/// 番号本身是磁力哈希串时一律跳过，绝不回落到哈希串。库本
+/// 体不改，清洗只发生在读/显示层。
+String magnetSafeDisplayTitle(String title, String code) {
+  final t = title.trim();
+  if (t.isNotEmpty && !isMagnetHashText(t)) return t;
+  final c = code.trim();
+  if (c.isNotEmpty && !isMagnetHashText(c)) return c;
+  return '未命名作品';
 }
 
 /// 姓名分组键：通讯录式首字母分组，只看每个候选名字的首字符，不猜读音。
@@ -673,8 +705,9 @@ class ActressWork {
   /// 空 = 入库时没有分类（名册源作品、旧库行），只在“全部”里显示。
   final String category;
 
-  /// 卡片主标题：有真实标题用标题，否则用番号。
-  String get displayTitle => title.isNotEmpty ? title : codeDisplay;
+  /// 卡片主标题：真标题 → 真番号 →「未命名作品」，磁力哈
+  /// 希串永远不许当标题（见 [magnetSafeDisplayTitle]）。
+  String get displayTitle => magnetSafeDisplayTitle(title, codeDisplay);
 
   /// 卡片副标题：日期 + 番号（标题已是番号时只剩日期）。
   String get displaySubtitle {

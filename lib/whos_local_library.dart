@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'actress/actress_database.dart';
 import 'actress/actress_film_library.dart';
 import 'actress/actress_json_fallback.dart';
+import 'actress/actress_models.dart';
 import 'actress/video_db_normalize.dart';
 
 /// whos 本地兜底库的一条作品。
@@ -37,7 +38,9 @@ class WhosLocalWork {
   bool get playable =>
       playUrl.startsWith('http://') || playUrl.startsWith('https://');
 
-  String get displayTitle => title.isNotEmpty ? title : code;
+  /// 显示名：真标题 → 真番号 →「未命名作品」，磁力哈希串
+  /// 永远不许当标题（见 [magnetSafeDisplayTitle]）。
+  String get displayTitle => magnetSafeDisplayTitle(title, code);
 
   /// 厂牌：番号里第一个 `-` 前面的字母段（fc2ppv-4913308 → fc2ppv，
   /// sdam-186 → sdam）。没有 `-` 时取开头的连续字母段。

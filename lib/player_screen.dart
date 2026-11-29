@@ -47,6 +47,8 @@ import 'follow_state.dart';
 import 'intro_outro_skip.dart';
 import 'track_selection.dart';
 import 'local_store.dart';
+import 'picture_in_picture_policy.dart';
+import 'resume_playback.dart';
 import 'live_subtitle_audio.dart';
 import 'live_subtitle_engine.dart';
 import 'live_subtitle_service.dart';
@@ -104,6 +106,7 @@ class PlayerScreen extends StatefulWidget {
     this.localOnly = false,
     this.allowOnlineFallback = true,
     this.mediaId,
+    this.resumeScopeId,
     this.playerFactory,
     this.videoBuilder,
     this.queue,
@@ -128,6 +131,12 @@ class PlayerScreen extends StatefulWidget {
   final bool localOnly;
   final bool allowOnlineFallback;
   final String? mediaId;
+
+  /// 断点续播作用域覆盖：detail 自身的 drama.id 与作品的稳定标识
+  /// 不一致时（如详情页代播的跨站线路、115 直达、P2P 磁力，detail
+  /// 是临时拼的）由调用方传宿主作品的作用域，保证存读同键。
+  /// 缺省用 detail.drama 的来源＋id 现拼。
+  final String? resumeScopeId;
   final AppRepository repository;
   final LocalStore store;
   final PlaybackQueue? queue;
@@ -330,6 +339,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   bool _pictureInPictureActive = false;
   bool _pictureInPictureRequested = false;
   bool _pictureInPictureHandlerInstalled = false;
+  String? _pictureInPictureSyncKey;
 
   /// 控制层当前显隐（由 PlayerControls 的 onControlsVisibilityChanged
   /// 同步）：内嵌未全屏时常驻返回跟着它一起自动隐藏/唤回（批次六，
@@ -351,6 +361,10 @@ class _PlayerScreenState extends State<PlayerScreen>
   final Map<String, VideoTrack> _videoTrackById = {};
   String? _externalSubUrl;
   bool _subtitlesOff = false;
+
+  /// .sub/.idx 字幕在 EXO/IJK 核下出不来时的切 MPV 提示，本页
+  /// 生命周期内只出一次，免得逐集重复弹。
+  bool _subFormatCoreHintShown = false;
 
   /// 定时关闭（M1）：本播放页持有，到点停播；「播完本集」在
   /// 播完处理里消费。页面关掉时在 dispose 里释放。
@@ -851,6 +865,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _player.stream.playing.listen((playing) {
         _maybeNotifyPlaybackStarted();
         _claimOrReportExternalAudio();
+        unawaited(_syncPictureInPictureParams());
         final plan = _plan;
         if (!playing || plan == null || plan.routeIndex == _routeIndex) {
           return;
@@ -868,6 +883,7 @@ class _PlayerScreenState extends State<PlayerScreen>
           setState(() {
             _aspectRatio = size.width / size.height;
           });
+          unawaited(_syncPictureInPictureParams());
           _scheduleSystemUi();
           if ((previousRatio >= 1) != (_aspectRatio >= 1)) {
             if (widget.embedded) {
@@ -909,8 +925,67 @@ class _PlayerScreenState extends State<PlayerScreen>
         final active = arguments is Map && arguments['active'] == true;
         _setPictureInPictureStatus(active: active, delayHiddenPause: !active);
       }
+      if (call.method == 'pictureInPictureAction') {
+        // 小窗播放/暂停按钮：已在目标态时不动（政策层判定）。
+        final action = pipRemoteActionFromArguments(call.arguments);
+        if (pipActionNeedsToggle(action, playing: _enginePlaying)) {
+          _togglePlayback();
+        }
+      }
     });
     unawaited(_refreshPictureInPictureStatus());
+  }
+
+  /// 把自动进窗布防下达原生：偏好开＋设备可用＋正在播才布防，
+  /// 播放态与宽高比一并带上（原生据 playing 翻小窗按钮图标、
+  /// 据宽高比定小窗形状）。参数没变不重复下达（键去重）。
+  Future<void> _syncPictureInPictureParams() async {
+    if (defaultTargetPlatform != TargetPlatform.android || _television) {
+      return;
+    }
+    final playing = _enginePlaying && _playIntent;
+    final enabled =
+        _pictureInPictureSupported &&
+        widget.store.playbackPreferences.autoPictureInPicture &&
+        playing &&
+        !_closed;
+    final arguments = pipConfigureArguments(
+      enabled: enabled,
+      playing: playing,
+      aspectRatio: _aspectRatio,
+    );
+    final key =
+        '${arguments['enabled']}:${arguments['playing']}:'
+        '${arguments['width']}:${arguments['height']}';
+    if (key == _pictureInPictureSyncKey) return;
+    _pictureInPictureSyncKey = key;
+    try {
+      await AppDevice.channel.invokeMethod<void>(
+        'configurePictureInPicture',
+        arguments,
+      );
+    } on PlatformException {
+      // 原生未接此方法的旧包静默，不影响播放。
+    } on MissingPluginException {}
+  }
+
+  /// 退页时撤防：不把布防状态留给下一个页面，
+  /// 免得在别的界面按 Home 误进小窗。
+  void _disarmPictureInPicture() {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    _pictureInPictureSyncKey = null;
+    unawaited(
+      AppDevice.channel
+          .invokeMethod<void>(
+            'configurePictureInPicture',
+            pipConfigureArguments(
+              enabled: false,
+              playing: false,
+              aspectRatio: null,
+            ),
+          )
+          .catchError((Object _) {}),
+    );
   }
 
   Future<void> _refreshPictureInPictureStatus() async {
@@ -956,6 +1031,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     } else {
       assign();
     }
+    unawaited(_syncPictureInPictureParams());
     if (_pictureInPictureVisible ||
         _lifecycleState == AppLifecycleState.resumed) {
       _pictureInPictureExitTimer?.cancel();
@@ -1031,12 +1107,9 @@ class _PlayerScreenState extends State<PlayerScreen>
       return;
     }
     _interactions.cancel();
-    final rawRatio = _aspectRatio.isFinite && _aspectRatio > 0
-        ? _aspectRatio
-        : 16 / 9;
-    final ratio = rawRatio.clamp(1 / 2.39, 2.39).toDouble();
-    final width = ratio >= 1 ? (1000 * ratio).round() : 1000;
-    final height = ratio >= 1 ? 1000 : (1000 / ratio).round();
+    final pipSize = pipAspectSize(_aspectRatio);
+    final width = pipSize.width;
+    final height = pipSize.height;
     _setPictureInPictureStatus(requested: true);
     await WidgetsBinding.instance.endOfFrame;
     if (!mounted || _closed) return;
@@ -1949,6 +2022,46 @@ class _PlayerScreenState extends State<PlayerScreen>
     _syncDanmaku();
   }
 
+  /// 本次播放的断点作用域（存读同键）：调用方给了覆盖就用覆盖，
+  /// 否则用 detail 作品的来源＋id 现拼。
+  String get _resumeScope =>
+      widget.resumeScopeId ??
+      resumeScopeId(widget.detail.drama.source, widget.detail.drama.id);
+
+  String? _lastResumePointKey;
+  double? _lastResumePointPosition;
+
+  /// 顺带落分集断点（续播的事实源，与 WatchEntry 历史分开）：
+  /// 位置增量不到 5 秒不重复写盘；集切换与看完（≥95% 转删除）
+  /// 不受节流。写失败不打扰播放（断点只是便利，不是账目）。
+  void _writeResumePoint(double position, double duration) {
+    if (_openedIndex < 0 || _openedIndex >= widget.detail.episodes.length) {
+      return;
+    }
+    final episode = widget.detail.episodes[_openedIndex];
+    final key = resumePointKey(_resumeScope, episode.number);
+    final finished = resumeIsFinished(position, duration);
+    if (!finished &&
+        _lastResumePointKey == key &&
+        _lastResumePointPosition != null &&
+        (position - _lastResumePointPosition!).abs() < 5) {
+      return;
+    }
+    _lastResumePointKey = key;
+    _lastResumePointPosition = position;
+    unawaited(
+      widget.store
+          .saveResumePointForScope(
+            _resumeScope,
+            episode.number,
+            position: position,
+            duration: duration,
+            source: widget.detail.drama.source,
+          )
+          .catchError((Object _) {}),
+    );
+  }
+
   Future<void> _saveProgress() async {
     if (_openedIndex < 0 || widget.store.profileEpoch != _profileEpoch) {
       return;
@@ -1987,6 +2100,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       } else {
         await store.saveMediaWatch(widget.mediaId!, entry);
       }
+      _writeResumePoint(position, duration);
       _savedProgressKey = progressKey;
       if (mounted && !_closed && _saveWarning != null) {
         setState(() => _saveWarning = null);
@@ -2307,6 +2421,18 @@ class _PlayerScreenState extends State<PlayerScreen>
         index >= widget.detail.episodes.length) {
       return;
     }
+    // 记忆播放：用户主动起播（首播/点集/连播下一集）且没人给位置时，
+    // 按这一集的断点续上。恢复/换线/核回退都带着现位置进来，不查。
+    if (position <= 0 &&
+        recoveryAction == null &&
+        routeSelection == null &&
+        !continueChain) {
+      position = widget.store.resumeStartForScope(
+        _resumeScope,
+        widget.detail.episodes[index].number,
+        source: widget.detail.drama.source,
+      );
+    }
     position = _applyIntroSkip(position);
     _sniffEmbedded = false;
     final baseEpisode = widget.detail.episodes[index];
@@ -2622,6 +2748,15 @@ class _PlayerScreenState extends State<PlayerScreen>
         _acceptErrors = true;
         if (_closed || ticket != _generation) {
           return;
+        }
+        // .sub/.idx 外挂字幕只有 MPV 核能解：计划走 EXO/IJK 时
+        // 字幕递不进去，给一句中文提示引导切 MPV（切核入口在
+        // 播放器菜单里现成有），本页只提示一次。
+        if ((useNativeForPlan || useIjkForPlan) &&
+            !_subFormatCoreHintShown &&
+            plan.subs.any(subtitleRequiresMpv)) {
+          _subFormatCoreHintShown = true;
+          _notice('该字幕是 .sub 格式，当前播放器显示不了，请在菜单里切换到 MPV 播放器');
         }
         if (useNativeForPlan) {
           _activeTvboxRig.plan = plan;
@@ -3736,14 +3871,21 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// MPV 开播后挂默认外挂字幕：规则见 [chooseDefaultSubtitle]
   /// （中文语言优先、否则第一条）。挂载失败不挡播放，菜单里可手动再选。
+  /// 递交前过 [mpvDeliverySource]：.sub 有同名 .idx 配对时改递 idx
+  /// （VobSub），菜单身份仍记原条目地址。
   Future<void> _loadDefaultExternalSubtitle(PlaybackPlan plan) async {
     if (plan.subs.isEmpty) return;
     final index = chooseDefaultSubtitle(plan.subs);
     if (index < 0) return;
     final sub = plan.subs[index];
+    final deliver = mpvDeliverySource(sub, plan.subs);
     try {
       await _player.setSubtitleTrack(
-        SubtitleTrack.uri(sub.url, title: sub.name, language: sub.lang),
+        SubtitleTrack.uri(
+          deliver.url,
+          title: deliver.name,
+          language: deliver.lang,
+        ),
       );
       _externalSubUrl = sub.url;
     } catch (_) {}
@@ -3838,12 +3980,16 @@ class _PlayerScreenState extends State<PlayerScreen>
           }
         case TrackMenuEntryKind.subtitleExternal:
           final url = entry.externalUrl;
-          final sub = (_plan?.subs ?? const <SubtitleSource>[])
-              .where((item) => item.url == url)
-              .firstOrNull;
+          final subs = _plan?.subs ?? const <SubtitleSource>[];
+          final sub = subs.where((item) => item.url == url).firstOrNull;
           if (sub != null) {
+            final deliver = mpvDeliverySource(sub, subs);
             await _player.setSubtitleTrack(
-              SubtitleTrack.uri(sub.url, title: sub.name, language: sub.lang),
+              SubtitleTrack.uri(
+                deliver.url,
+                title: deliver.name,
+                language: deliver.lang,
+              ),
             );
             _externalSubUrl = sub.url;
             _subtitlesOff = false;
@@ -4308,6 +4454,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     _frameNudgeTimers.clear();
     _pictureInPictureExitTimer?.cancel();
     if (_pictureInPictureHandlerInstalled) {
+      _disarmPictureInPicture();
       AppDevice.channel.setMethodCallHandler(null);
     }
     _interactions.dispose();

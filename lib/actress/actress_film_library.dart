@@ -124,7 +124,9 @@ class FilmLibraryEntry {
   bool get playable =>
       playUrl.startsWith('http://') || playUrl.startsWith('https://');
 
-  String get displayTitle => title.isNotEmpty ? title : code;
+  /// 显示名：真标题 → 真番号 →「未命名作品」，磁力哈希串
+  /// 永远不许当标题（见 [magnetSafeDisplayTitle]）。
+  String get displayTitle => magnetSafeDisplayTitle(title, code);
 
   String get displaySubtitle {
     final parts = <String>[];
@@ -501,24 +503,19 @@ class FilmLibraryService implements FilmDbFallbackProvider {
   /// 不在列表滚动时反复做）。
   /// open() 实际会打开的路径（挑选口径的唯一出处，open()
   /// 与 _ensureFilmOpen 的守卫比对共用，不许两处分叉）：
-  /// 工作库文件在且非空用工作库；不在（还没导入/导入失
-  /// 败）落 MYTV/db 本地 .db 兜底（2026-11-29 用户令）——
-  /// 挑选走名单侧同一份结果（database.localFallbackDbPath），
-  /// 两边读同一个库、不混排；兜底也没有时回工作库路径
-  /// （open() 会在那条路上如实报错）。
+  /// 只认内部工作库（导入落成的库）。2026-11-29 晚用户定版
+  /// 「女优库只认导入版」：此前没导入时落 MYTV/db 外置 .db
+  /// 兜底直读的路已摘除——工作库不在就是不在，open() 会在
+  /// 工作库路径上如实报错、页面回未导入空态；外置 .db 改
+  /// 走「挂载库」简易模式（mounted_library.dart）。
   Future<String> _effectiveDbPath() async {
-    final workingPath = await actressWorkingDbPath();
-    final probe = File(workingPath);
-    if (probe.existsSync() && probe.lengthSync() > 0) return workingPath;
-    final fallback = await database.localFallbackDbPath();
-    if (fallback != null && fallback.isNotEmpty) return fallback;
-    return workingPath;
+    return actressWorkingDbPath();
   }
 
   Future<FilmLibraryOpenResult> open() async {
     await close();
-    // 实际打开的路径见 _effectiveDbPath；兜底库只读打开
-    // （下面 openDatabase 本就是 readOnly）。
+    // 实际打开的路径见 _effectiveDbPath（只认内部工作库）；
+    // 下面 openDatabase 本就是 readOnly。
     final effectivePath = await _effectiveDbPath();
     final probeFile = File(effectivePath);
     final dbPath = effectivePath;
@@ -1954,15 +1951,15 @@ class FilmLibraryService implements FilmDbFallbackProvider {
     return out;
   }
 
-  /// 兜底打开守卫：没打开过就打开；实际应打开的路径变了
-  /// （用户换了 db 文件/导入接管/兜底出现）就关旧连接重
-  /// 开。失败回 false，调用方回空、不拖垮兜底。
+  /// 打开守卫：没打开过就打开；实际应打开的路径变了
+  /// （导入换库/文件被删）就关旧连接重开。失败回 false，
+  /// 调用方回空、不拖垮上层。
   /// 比对必须用 _effectiveDbPath（open() 真会选的那条）：
-  /// 此前只比工作库路径，兜底态下 _dbPath 是兜底文件、永
-  /// 远比不上，于是每次调用都关库重开一遍（开库含计数与
+  /// 此前只比工作库路径、而 open() 会落到别的路径时，_dbPath
+  /// 永远比不上，于是每次调用都关库重开一遍（开库含计数与
   /// 探针，很重），并发调用还会互相关掉对方正在用的连接
   /// ——查询抛 database_closed 被上层吞成空列表（2026-
-  /// 11-29 真机兜底态分类/列表时空时有的同源嫌疑）。
+  /// 11-29 真机分类/列表时空时有的同源嫌疑）。
   Future<bool> _ensureFilmOpen() async {
     try {
       final effectivePath = await _effectiveDbPath();
@@ -3320,12 +3317,15 @@ class _FilmDetailPageState extends State<FilmDetailPage> {
   }
 
   /// P2P 线路出不出现只看引擎：装了且开关开才有这条路。
+  /// 可用时顺手播前预热（2026-11-30）：详情页已确认有磁力
+  /// 线，先把引擎进程拉起来，用户点 P2P 时不再等冷启。
   Future<void> _loadP2pAvailability() async {
     final store = MagnetEngineStore();
     final version = await store.installedVersion();
     final enabled = version != null && await store.isEnabled();
     if (!mounted) return;
     setState(() => _p2pAvailable = enabled);
+    if (enabled) prewarmMagnetEngine();
   }
 
   /// 磁力点播：网盘有片直接播；没有自动提交离线；没登入先

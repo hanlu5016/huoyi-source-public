@@ -29,6 +29,7 @@ import 'package:http/http.dart' as http;
 
 import '../core_bridge.dart';
 import '../models.dart';
+import '../track_selection.dart';
 import 'cloud_115_offline.dart';
 import 'cloud_credential_store.dart';
 import 'cloud_drive_types.dart';
@@ -162,6 +163,11 @@ class CloudDriveEngine {
   /// 卡片缓存（详情/播放时取回文件信息），简单 FIFO，上限 500 条。
   final Map<String, _CachedEntry> _cache = {};
   static const _cacheCap = 500;
+
+  /// 同名配对字幕索引（视频卡片键 → 同文件夹里与视频同名的字幕
+  /// 文件）：列表转换时按页建立，播放取链时据此自动挂载同名字幕。
+  /// 与 [_cache] 同口径 FIFO、同样上限。
+  final Map<String, List<CloudDriveFile>> _siblingSubs = {};
 
   /// 剧集分组缓存（卡片 id → 分组成员），与 [_cache] 同口径 FIFO。
   final Map<String, _GroupedEntry> _groups = {};
@@ -923,6 +929,7 @@ class CloudDriveEngine {
       }
       visible.add(file);
     }
+    _indexSiblingSubtitles(providerId, visible);
     // VOB 分段：同一目录里只要有 VOB，就归成一个“DVD 正片”条目，
     // IFO/BUP 元数据文件不再单独成卡；没有 VOB 时 IFO/BUP 保持原样。
     final vobs = visible.where((f) => isVobFile(f.name)).toList();
@@ -1124,6 +1131,68 @@ class CloudDriveEngine {
     final dot = name.lastIndexOf('.');
     final base = dot > 0 ? name.substring(0, dot) : name;
     return base.toLowerCase();
+  }
+
+  /// 同名配对字幕索引：把一页里与视频同名（去扩展名相等、大小写
+  /// 不敏感，与同名图片同一口径）的字幕文件记到视频名下，播放
+  /// 取链时自动挂载。字幕文件本身仍单独成卡，这里只多记一份
+  /// 关联；语言后缀形（片名.chs.srt）不算同名，不扩口径。
+  void _indexSiblingSubtitles(
+    String providerId,
+    List<CloudDriveFile> files,
+  ) {
+    final subsByBase = <String, List<CloudDriveFile>>{};
+    for (final file in files) {
+      if (file.kind == CloudFileKind.subtitle) {
+        subsByBase.putIfAbsent(_baseName(file.name), () => []).add(file);
+      }
+    }
+    if (subsByBase.isEmpty) return;
+    for (final file in files) {
+      if (file.kind != CloudFileKind.video) continue;
+      final subs = subsByBase[_baseName(file.name)];
+      if (subs == null || subs.isEmpty) continue;
+      final key = dramaId(providerId, file.id);
+      if (_siblingSubs.length >= _cacheCap &&
+          !_siblingSubs.containsKey(key)) {
+        _siblingSubs.remove(_siblingSubs.keys.first);
+      }
+      _siblingSubs[key] = subs;
+    }
+  }
+
+  /// 同名配对字幕取链：把索引到的同名字幕逐条取直链组装成外挂
+  /// 字幕列表（走播放器现行 plan.subs 管线，默认条由播放器按
+  /// 中文优先规则选、菜单可切）。单条取链失败只跳过该条，
+  /// 字幕挂不上不挡播放。
+  Future<List<SubtitleSource>> _sameNameSubtitles(
+    CloudDriveProvider provider,
+    CloudCredentials credentials,
+    String key,
+    String dramaIdValue,
+  ) async {
+    final files = _siblingSubs[key] ?? _siblingSubs[dramaIdValue];
+    if (files == null || files.isEmpty) return const [];
+    final subs = <SubtitleSource>[];
+    for (final file in files) {
+      try {
+        final link = await provider.directLink(
+          _httpClient,
+          credentials,
+          file,
+        );
+        subs.add(
+          SubtitleSource(
+            url: link.url,
+            name: file.name,
+            format: fileExtension(file.name),
+          ),
+        );
+      } catch (_) {
+        // 单条字幕取链失败跳过，不挡播放。
+      }
+    }
+    return subs;
   }
 
   bool _isPosterName(String name) {
@@ -1370,6 +1439,11 @@ class CloudDriveEngine {
     final credentials = _credentials(providerId);
     try {
       final link = await _directOrTranscode(provider, credentials, file);
+      // 同名配对字幕：同文件夹里与视频同名的字幕文件自动挂上
+      // （含 .sub/.idx，递交 MPV 前的 VobSub 配对改写在播放层）。
+      final subs = file.kind == CloudFileKind.video
+          ? await _sameNameSubtitles(provider, credentials, key, drama.id)
+          : const <SubtitleSource>[];
       if (isStrmFile(file.name)) {
         // STRM 指针文件：读内容取第一行流地址，再走正常播放链；
         // 内容无效时诚实报错。只展开一层，不递归。
@@ -1381,6 +1455,7 @@ class CloudDriveEngine {
           url: target,
           originalUrl: target,
           headers: link.headers,
+          subs: subs,
         );
       }
       if (file.kind == CloudFileKind.image) {
@@ -1404,6 +1479,7 @@ class CloudDriveEngine {
         originalUrl: link.url,
         headers: link.headers,
         forceMpv: forceMpv,
+        subs: subs,
       );
     } on CloudDriveException catch (e) {
       throw AppFailure(e.message);

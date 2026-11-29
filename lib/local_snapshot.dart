@@ -37,6 +37,9 @@ class LocalSnapshot {
     'followStates',
     'seriesCandidates',
     'mediaHistory',
+    // 分集断点续播（每用户），必须列入受管字段，
+    // 否则保存续播断点会被 commit 判为「无效的本地配置字段」。
+    'resumePoints',
     'source',
     'hideVip',
     'pythonCfDisguise',
@@ -110,7 +113,7 @@ class LocalSnapshot {
       globalKeys.contains(key) ||
       libraryKeys.contains(key) ||
       RegExp(
-        r'^profile\.[a-zA-Z0-9_-]{1,64}\.(history|favorites|followStates|seriesCandidates|mediaHistory|source|hideVip|hiddenSites|playback|downloadPreferences|catalogView|recentSearches|watchStats|zoneSources|lanRecords|lanSettings|lanReceipts)$',
+        r'^profile\.[a-zA-Z0-9_-]{1,64}\.(history|favorites|followStates|seriesCandidates|mediaHistory|resumePoints|source|hideVip|hiddenSites|playback|downloadPreferences|catalogView|recentSearches|watchStats|zoneSources|lanRecords|lanSettings|lanReceipts)$',
       ).hasMatch(key);
 
   Map<String, Object> get values => Map.of(_values);

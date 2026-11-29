@@ -833,6 +833,20 @@ class _FullscreenFeedScreenState extends State<FullscreenFeedScreen>
     final drama = _items[_index];
     _episodeByKey[_keyFor(drama)] = _episode;
     _positionByKey[_resumeKeyFor(drama, _episode)] = _player.position;
+    // 同步落一份持久断点（与详情/播放器共用同一存储）：内存表只
+    // 活在本页会话，进程被杀就丢；落盘后重开同一集能续上。
+    final detail = _details[_keyFor(drama)];
+    if (detail != null && _episode >= 0 && _episode < detail.episodes.length) {
+      unawaited(
+        widget.store.saveResumePoint(
+          source: drama.source,
+          workId: drama.id,
+          episodeNumber: detail.episodes[_episode].number,
+          position: _player.position,
+          duration: _player.duration,
+        ),
+      );
+    }
   }
 
   Future<void> _prefetch(int index) async {
@@ -885,7 +899,14 @@ class _FullscreenFeedScreenState extends State<FullscreenFeedScreen>
         _episodeByKey[_keyFor(drama)] ?? _episode,
         detail.episodes.length,
       );
-      final start = _positionByKey[_resumeKeyFor(drama, episode)] ?? 0;
+      // 内存里没有（新进程/首次滑到）时回落持久断点。
+      final start =
+          _positionByKey[_resumeKeyFor(drama, episode)] ??
+          widget.store.resumeStartFor(
+            source: drama.source,
+            workId: drama.id,
+            episodeNumber: detail.episodes[episode].number,
+          );
       if (!mounted || token != _playToken) return;
       setState(() => _episode = episode);
       await _player.open(

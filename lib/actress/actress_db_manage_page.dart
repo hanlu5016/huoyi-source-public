@@ -7,8 +7,9 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as path;
 
 import '../content_registry.dart';
+import '../core_bridge.dart';
+import '../local_store.dart';
 import '../station_library.dart';
-import 'actress_database.dart';
 import 'actress_db_export.dart';
 import 'actress_db_info.dart';
 import 'actress_db_kind.dart';
@@ -17,6 +18,8 @@ import 'actress_magnet_library.dart';
 import 'actress_mytv_bind.dart';
 import 'actress_sql_import.dart';
 import 'actress_sql_import_controller.dart';
+import 'mounted_library.dart';
+import 'mounted_library_page.dart';
 
 /// 原生设备通道：导出另存走系统保存框 + 原生流式拷贝
 /// （saveFileToUserLocation，MainActivity 实现）。通道不存在
@@ -58,6 +61,11 @@ class ActressDbManagePage extends StatefulWidget {
     this.stationDeleter,
     this.stationRestorer,
     this.dbKindDetector,
+    this.repository,
+    this.store,
+    this.mountStore,
+    this.mountScanLoader,
+    this.mountFilePicker,
   });
 
   /// 内部工作库路径。
@@ -99,6 +107,16 @@ class ActressDbManagePage extends StatefulWidget {
   /// 默认走控制器 detectDbFileKind（按内容流式识别）。
   final Future<ActressDbFileKind> Function(String path)? dbKindDetector;
 
+  // 挂载库区接缝（2026-11-29 挂载库批）：repository/store 供
+  // 打开挂载库浏览页时透传（播放器与磁力离线要用）；为空时
+  // 「打开」给中文提示。mountStore/mountScanLoader/mount-
+  /// FilePicker 是测试接缝，生产走单例与默认扫描/选文件。
+  final AppRepository? repository;
+  final LocalStore? store;
+  final MountedLibraryStore? mountStore;
+  final Future<MountedScanResult> Function()? mountScanLoader;
+  final Future<String?> Function()? mountFilePicker;
+
   @override
   State<ActressDbManagePage> createState() => _ActressDbManagePageState();
 }
@@ -135,18 +153,21 @@ class _ActressDbManagePageState extends State<ActressDbManagePage> {
   /// 绑定结果由列表页启动时解析并缓存，这里只读缓存口径）。
   var _mytvBound = false;
 
-  /// 本地 .db 兜底呈现（2026-11-29 对齐凡人）：只读数据库单例
-  /// 的现行状态，不在这里另起开库。[_fallbackActiveNote] 非空
-  /// ＝没导入但兜底正在出数；[_fallbackBlockedNote] 非空＝兜底
-  /// 被「所有文件访问权限」挡住。两者都为空才是真没库。
-  String? _fallbackActiveNote;
-  String? _fallbackBlockedNote;
+  /// 挂载库区状态（2026-11-29 挂载库批）：已登记的挂载条目
+  /// 与 MYTV/db 里扫到的未挂载候选；挂载只是登记，不复制
+  /// 不改原文件。女优库自 2026-11-29 定版起只认导入版，
+  /// 外置 .db 不再冒充女优库——改由本区挂载简易浏览。
+  var _mountedEntries = const <MountedLibraryEntry>[];
+  var _mountCandidates = const <MountedDbCandidate>[];
+  var _mountNeedsPermission = false;
+  var _mountBusy = false;
 
   @override
   void initState() {
     super.initState();
     _controller.addListener(_onControllerChanged);
     _refresh();
+    unawaited(_refreshMounts());
   }
 
   @override
@@ -186,12 +207,6 @@ class _ActressDbManagePageState extends State<ActressDbManagePage> {
         // MYTV 绑定状态（导出复制用）：只读列表页启动时已解析的
         // 缓存，不在这里另起解析（不给本页刷新引入额外异步）。
         _mytvBound = ActressMytvBind.instance.current?.bound ?? false;
-        // 兜底呈现同理只读单例现行状态（开库在名单侧发生）。
-        final database = SqfliteActressDatabase.instance;
-        _fallbackActiveNote = database.usingLocalFallback
-            ? database.openFallbackNote
-            : null;
-        _fallbackBlockedNote = database.openFallbackBlockedNote;
       });
     } catch (_) {
       if (!mounted) return;
@@ -576,9 +591,9 @@ class _ActressDbManagePageState extends State<ActressDbManagePage> {
             _refresh();
           },
           onImportFailed: () async {
-            // 导入失败：重开一次数据库——工作库不可用时开
-            // 库层自动落 MYTV/db 本地兜底（若有），管理页与
-            // 名单随之有数据可用，不停在失败态。
+            // 导入失败：重开一次数据库刷新状态——2026-11-29
+            // 定版后女优库只认导入版，失败就停在未导入空态
+            // ＋失败原因呈现，不再落任何外置兜底。
             await widget.reloadDatabase();
             _refresh();
           },
@@ -855,81 +870,231 @@ class _ActressDbManagePageState extends State<ActressDbManagePage> {
     }
   }
 
-  /// 「当前数据库」未导入时的呈现（2026-11-29 对齐凡人同页）：
-  /// 三态分开说，不再只有一句「演员库现在是空的」——
-  /// 1. 兜底正在出数：明说数据来自 MYTV/db 的 .db（只读），
-  ///    导入成功自动接管；
-  /// 2. 兜底被权限挡住：明说缺哪个权限＋去授权/重新检测两钮；
-  /// 3. 真没库：原口径之外补一行 .db 外置路的指路（把 .db 放
-  ///    进 MYTV/db 就能只读用，不必导入）。
+  /// 「当前数据库」未导入时的呈现（2026-11-29 定版收口）：
+  /// 女优库只认导入版，没导入就是空态＋导入引导——外置 .db
+  /// 不再悄悄绑成女优库直读；MYTV/db 或别处的 .db 改走下方
+  /// 「挂载库」简易浏览（只取分类/标题/封面/播放链接）。
   Widget _noDbSection(ColorScheme colors, TextTheme textStyle) {
     final dimStyle = textStyle.bodyMedium?.copyWith(
       color: colors.onSurfaceVariant,
     );
-    final activeNote = _fallbackActiveNote;
-    if (activeNote != null) {
-      return Text(
-        '还没有导入 .sql 数据库。\n当前$activeNote——演员库的数据来自 '
-        'MYTV/db 里的 .db 文件（只读），导入 .sql 成功后自动接管。',
-        style: dimStyle,
-      );
+    return Text(
+      '还没有导入数据库。\n演员库现在是空的，导入一份 .sql 数据库后就能用。\n'
+      '放在 MYTV/db 或别处的 .db 文件可以在下方「挂载库」里挂载，'
+      '按分类简易浏览、点开能播（不进女优库）。',
+      style: dimStyle,
+    );
+  }
+
+  // ---------------------------------------------------------------------
+  // 挂载库区（2026-11-29 挂载库批）
+  // ---------------------------------------------------------------------
+
+  MountedLibraryStore get _mountStore =>
+      widget.mountStore ?? MountedLibraryStore.instance;
+
+  Future<void> _refreshMounts() async {
+    try {
+      final entries = await _mountStore.load();
+      final scan = await (widget.mountScanLoader ??
+          scanDefaultMountCandidates)();
+      if (!mounted) return;
+      final mountedPaths = {for (final entry in entries) entry.path};
+      setState(() {
+        _mountedEntries = entries;
+        _mountCandidates = [
+          for (final candidate in scan.candidates)
+            if (!mountedPaths.contains(candidate.filePath)) candidate,
+        ];
+        _mountNeedsPermission = scan.needsPermission;
+      });
+    } catch (_) {
+      // 挂载区刷新失败不挡本页其余功能。
     }
-    final blockedNote = _fallbackBlockedNote;
-    if (blockedNote != null) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(blockedNote, style: dimStyle),
-          const SizedBox(height: 4),
+  }
+
+  Future<void> _mountCandidate(MountedDbCandidate candidate) async {
+    if (_mountBusy) return;
+    setState(() => _mountBusy = true);
+    try {
+      await _mountStore.mount(candidate.filePath);
+    } finally {
+      if (mounted) setState(() => _mountBusy = false);
+    }
+    await _refreshMounts();
+  }
+
+  Future<void> _unmountEntry(MountedLibraryEntry entry) async {
+    if (_mountBusy) return;
+    setState(() => _mountBusy = true);
+    try {
+      await _mountStore.unmount(entry.path);
+    } finally {
+      if (mounted) setState(() => _mountBusy = false);
+    }
+    await _refreshMounts();
+  }
+
+  Future<void> _pickAndMount() async {
+    if (_mountBusy) return;
+    String? picked;
+    final picker = widget.mountFilePicker;
+    if (picker != null) {
+      picked = await picker();
+    } else {
+      final files = await FilePicker.pickFiles(type: FileType.any);
+      picked = files.isEmpty ? null : files.first.path;
+    }
+    if (picked == null || !mounted) return;
+    if (!picked.toLowerCase().endsWith('.db')) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('挂载只认 .db 数据库文件，请重新选')),
+      );
+      return;
+    }
+    var pickedSize = 0;
+    try {
+      pickedSize = File(picked).lengthSync();
+    } catch (_) {
+      pickedSize = 0;
+    }
+    await _mountCandidate(
+      MountedDbCandidate(
+        filePath: picked,
+        name: path.basename(picked),
+        sizeBytes: pickedSize,
+      ),
+    );
+  }
+
+  Future<void> _requestMountPermission() async {
+    await ActressMytvBind.instance.requestPermission();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('在系统设置里给火蚁TV开启「所有文件访问权限」，回来点「重新检测」'),
+      ),
+    );
+  }
+
+  void _openMounted(MountedLibraryEntry entry) {
+    final repository = widget.repository;
+    final store = widget.store;
+    if (repository == null || store == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('这个入口暂时打不开挂载库，请从演员库的数据库管理进入')),
+      );
+      return;
+    }
+    unawaited(
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => MountedLibraryPage(
+            entry: entry,
+            repository: repository,
+            store: store,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _mountSection(ColorScheme colors, TextTheme textStyle) {
+    final dimStyle = textStyle.bodyMedium?.copyWith(
+      color: colors.onSurfaceVariant,
+    );
+    String sizeText(int bytes) {
+      if (bytes <= 0) return '';
+      final mb = bytes / (1024 * 1024);
+      return '（${mb.toStringAsFixed(mb >= 100 ? 0 : 1)} MB）';
+    }
+
+    return Column(
+      key: const ValueKey('actress-db-manage-mount-section'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '把别的 .db 数据库挂上来简易浏览：只取分类、标题、封面、'
+          '播放链接，按分类看、点开能播；其余详情打开时从站点补。'
+          '挂载只是登记，不复制、不改原文件；和女优库分开，'
+          '不进演员库名单与搜索。',
+          style: dimStyle,
+        ),
+        if (_mountNeedsPermission) ...[
+          const SizedBox(height: 6),
+          Text(
+            '还没给「所有文件访问权限」，扫不到 MYTV/db 里的 .db。'
+            '去授权后点「重新检测」；也可以用下方「选文件挂载」逐个选。',
+            style: dimStyle,
+          ),
           Row(
             children: [
               TextButton(
-                key: const ValueKey('actress-db-manage-fallback-grant'),
-                onPressed: () => unawaited(_requestFallbackPermission()),
+                key: const ValueKey('actress-db-manage-mount-grant'),
+                onPressed: () => unawaited(_requestMountPermission()),
                 child: const Text('去授权'),
               ),
               TextButton(
-                key: const ValueKey('actress-db-manage-fallback-recheck'),
-                onPressed: () => unawaited(_recheckFallback()),
+                key: const ValueKey('actress-db-manage-mount-recheck'),
+                onPressed: () => unawaited(_refreshMounts()),
                 child: const Text('重新检测'),
               ),
             ],
           ),
         ],
-      );
-    }
-    return Text(
-      '还没有导入数据库。\n演员库现在是空的，导入一份 .sql 数据库后就能用。\n'
-      '也可以把 .db 数据库文件放进手机根目录的 MYTV/db 文件夹：'
-      '没导入时演员库会自动只读使用它，不用导入。',
-      style: dimStyle,
+        for (final entry in _mountedEntries)
+          ListTile(
+            key: ValueKey('mounted-entry-${entry.path}'),
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.storage_outlined),
+            title: Text(entry.name),
+            subtitle: const Text('已挂载'),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextButton(
+                  onPressed: _mountBusy ? null : () => _openMounted(entry),
+                  child: const Text('打开'),
+                ),
+                TextButton(
+                  onPressed: _mountBusy
+                      ? null
+                      : () => unawaited(_unmountEntry(entry)),
+                  child: const Text('取消挂载'),
+                ),
+              ],
+            ),
+          ),
+        for (final candidate in _mountCandidates)
+          ListTile(
+            key: ValueKey('mounted-candidate-${candidate.filePath}'),
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.storage_outlined),
+            title: Text(candidate.name),
+            subtitle: Text('在 MYTV/db 里${sizeText(candidate.sizeBytes)}'),
+            trailing: TextButton(
+              onPressed: _mountBusy
+                  ? null
+                  : () => unawaited(_mountCandidate(candidate)),
+              child: const Text('挂载'),
+            ),
+          ),
+        if (_mountedEntries.isEmpty && _mountCandidates.isEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text('MYTV/db 里暂时没扫到 .db 文件。', style: dimStyle),
+          ),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            key: const ValueKey('actress-db-manage-mount-pick'),
+            onPressed: _mountBusy ? null : () => unawaited(_pickAndMount()),
+            icon: const Icon(Icons.folder_open_outlined, size: 18),
+            label: const Text('选文件挂载'),
+          ),
+        ),
+      ],
     );
-  }
-
-  /// 兜底被权限挡住时的「去授权」：打开系统设置页；回来后
-  /// 点「重新检测」生效。
-  Future<void> _requestFallbackPermission() async {
-    await ActressMytvBind.instance.requestPermission();
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('在系统设置里给火蚁TV开启「所有文件访问权限」，回来点「重新检测」')),
-    );
-  }
-
-  /// 兜底「重新检测」：刷新绑定→强制重读数据库（兜底能挂上
-  /// 就挂上）→刷新本页呈现。
-  Future<void> _recheckFallback() async {
-    try {
-      await ActressMytvBind.instance.ensureBound(refresh: true);
-    } catch (_) {
-      // 绑定刷新失败不挡重读：重读里会再探一次。
-    }
-    try {
-      await SqfliteActressDatabase.instance.reloadIfChanged(force: true);
-    } catch (_) {
-      // 重读失败原因在名单侧/结果行呈现，本页只刷新状态。
-    }
-    await _refresh();
   }
 
   // ---------------------------------------------------------------------
@@ -956,6 +1121,9 @@ class _ActressDbManagePageState extends State<ActressDbManagePage> {
             _noDbSection(colors, textStyle)
           else
             _currentDbInfo(colors, textStyle),
+          const SizedBox(height: 20),
+          _sectionTitle(textStyle, '挂载库（简易浏览）'),
+          _mountSection(colors, textStyle),
           const SizedBox(height: 20),
           _sectionTitle(textStyle, '导入与更新'),
           _actionRow(

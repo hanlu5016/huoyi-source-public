@@ -1,12 +1,16 @@
-// MissAV 分类真机失效验收（2026-11-29）：真机场景——覆
-// 盖装后无工作库、MYTV/db 里放着原合并库 .db 兜底直读。
+// MissAV 分类真机失效验收（2026-11-29）：原场景是覆盖装
+// 后靠 MYTV/db 旁置 .db 兜底直读；2026-11-29 晚定版收口
+// （女优库只认导入版）后，本文件的全链场景改走「同一份库
+// 复制到内部工作库路径＝已导入态」，映射与筛选断言不变；
+// 另加一条否定钉子：没导入时旁置 .db 不再冒充女优库。
 // 钉住四件事：
-// 1. 兜底挑选→开库→分类→MissAV 映射→本地分页全链可用，
-//    且兜底态反复取数不开库重开（_ensureFilmOpen 守卫）；
-// 2. 名单侧（SqfliteActressDatabase）同一份兜底库：主分
+// 1. 已导入工作库→分类→MissAV 映射→本地分页全链可用，
+//    且反复取数不开库重开（_ensureFilmOpen 守卫）；
+// 2. 名单侧（SqfliteActressDatabase）同一份工作库：主分
 //    类/厂牌清单现算、按映射集合筛人只留有该类作品的人；
-// 3. 同一份库作为已导入工作库时，名单筛选同口径生效；
-// 4. 主页部件：兜底态冷启、在线全灭，点分类出本地列表；
+// 3. 没导入（只有旁置 .db）时名单侧报「还没有导入数据
+//    库」、取数抛 ActressNoExternalDbException，不出数；
+// 4. 主页部件：工作库态冷启、在线全灭，点分类出本地列表；
 //    无本地又无在线的分类出中文降级说明＋重试，不无声空置。
 // 夹具 = 微型真合并库（工地 missav_map_fix_20261129/work，
 // schema 与母库一致：11 部作品/2 位女优）。
@@ -376,9 +380,9 @@ class _FakeJavdb extends JavdbApiClient {
   Future<List<JavdbActor>> actors({int page = 1}) async => const [];
 }
 
-/// 数 open() 次数的影视库服务：兜底态下 _ensureFilmOpen
-/// 的守卫若失效，每次取数都会关库重开一遍（open 计数随
-/// 之涨），守卫对了开一次就够。
+/// 数 open() 次数的影视库服务：_ensureFilmOpen 的守卫若
+/// 失效，每次取数都会关库重开一遍（open 计数随之涨），
+/// 守卫对了开一次就够。
 class _CountingFilmService extends FilmLibraryService {
   _CountingFilmService({required super.database});
 
@@ -391,8 +395,22 @@ class _CountingFilmService extends FilmLibraryService {
   }
 }
 
-/// 名单侧同一套断言（兜底态/工作库态共用）：清单现算 +
-/// 按映射集合筛人只留有该类作品的人。
+/// 把夹具库复制到内部工作库路径（＝已导入态）/收尾删
+/// 除并关连接（回没导入态）。
+Future<void> _installWorkingFixture() async {
+  final working = File(path.join(_docsDir, actressWorkingDbFileName));
+  await working.parent.create(recursive: true);
+  await File(_fixtureDb).copy(working.path);
+}
+
+Future<void> _removeWorkingFixture() async {
+  await SqfliteActressDatabase.instance.close();
+  final working = File(path.join(_docsDir, actressWorkingDbFileName));
+  if (working.existsSync()) working.deleteSync();
+}
+
+/// 名单侧断言（工作库态）：清单现算 + 按映射集合筛人
+/// 只留有该类作品的人。
 Future<void> _expectPersonsFiltering(String stateLabel) async {
   final db = SqfliteActressDatabase.instance;
   final mains = await db.mainCategoryFacets();
@@ -508,10 +526,13 @@ void main() {
     NvkuEntryCache.clearForTest();
   });
 
-  test('链路：兜底挑选→开库→分类→映射→本地分页（原合并库）', () async {
-    final picked = await SqfliteActressDatabase.instance
-        .localFallbackDbPath();
-    expect(picked, _fixtureDb);
+  test('链路：已导入工作库→分类→映射→本地分页（原合并库）', () async {
+    await _installWorkingFixture();
+    addTearDown(_removeWorkingFixture);
+    final reload = await SqfliteActressDatabase.instance.reloadIfChanged(
+      force: true,
+    );
+    expect(reload.error, isNull);
 
     final svc = FilmLibraryService(
       database: SqfliteActressDatabase.instance,
@@ -582,7 +603,7 @@ void main() {
     );
     expect(subtitle.length, 2);
 
-    // 反复取页（_ensureFilmOpen 在兜底态每次关库重开）后仍稳。
+    // 反复取页（_ensureFilmOpen 守卫按实际打开路径判）后仍稳。
     for (var i = 0; i < 3; i++) {
       final again = await library.pageAsync(
         videoCategories: const ['无码'],
@@ -599,7 +620,9 @@ void main() {
     expect(timeline.length, 11);
   });
 
-  test('兜底态反复取数不开库重开（_ensureFilmOpen 守卫）', () async {
+  test('工作库态反复取数不开库重开（_ensureFilmOpen 守卫）', () async {
+    await _installWorkingFixture();
+    addTearDown(_removeWorkingFixture);
     final svc = _CountingFilmService(
       database: SqfliteActressDatabase.instance,
     );
@@ -625,16 +648,26 @@ void main() {
     expect(svc.openCount, 1);
   });
 
-  test('名单侧：兜底库清单现算＋按映射筛人', () async {
+  test('名单侧：没导入时旁置 .db 不冒充女优库（定版收口）', () async {
+    await _removeWorkingFixture();
+    // MYTV/db 里仍放着原合并库 .db（_fixtureDb 一直在）：
+    // 定版后它不再被女优库读，只经挂载库简易模式可用。
+    expect(File(_fixtureDb).existsSync(), isTrue);
     final reload = await SqfliteActressDatabase.instance.reloadIfChanged(
       force: true,
     );
-    expect(reload.error, isNull);
-    expect(SqfliteActressDatabase.instance.usingLocalFallback, isTrue);
-    await _expectPersonsFiltering('兜底态');
+    expect(reload.error, isNotNull);
+    expect(reload.error, contains('还没有导入数据库'));
+    // 分类口没库回空是界面既有口径：旁置库分类一条不漏进来。
+    final facets = await SqfliteActressDatabase.instance
+        .mainCategoryFacets();
+    expect(facets, isEmpty);
   });
 
-  testWidgets('页面：兜底态冷启、在线全灭，点分类出本地列表', (tester) async {
+  testWidgets('页面：工作库态冷启、在线全灭，点分类出本地列表', (tester) async {
+    // 装夹具是真实文件 IO：假时钟区里直接 await 会死锁，走 runAsync。
+    await tester.runAsync(_installWorkingFixture);
+    addTearDown(_removeWorkingFixture);
     tester.view.physicalSize = const Size(2800, 900);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -710,18 +743,12 @@ void main() {
   });
 
   test('名单侧：同一份库作已导入工作库，筛选同口径', () async {
-    final working = File(path.join(_docsDir, actressWorkingDbFileName));
-    await File(_fixtureDb).copy(working.path);
-    try {
-      final reload = await SqfliteActressDatabase.instance.reloadIfChanged(
-        force: true,
-      );
-      expect(reload.error, isNull);
-      expect(SqfliteActressDatabase.instance.usingLocalFallback, isFalse);
-      await _expectPersonsFiltering('工作库态');
-    } finally {
-      await SqfliteActressDatabase.instance.close();
-      if (working.existsSync()) working.deleteSync();
-    }
+    await _installWorkingFixture();
+    addTearDown(_removeWorkingFixture);
+    final reload = await SqfliteActressDatabase.instance.reloadIfChanged(
+      force: true,
+    );
+    expect(reload.error, isNull);
+    await _expectPersonsFiltering('工作库态');
   });
 }

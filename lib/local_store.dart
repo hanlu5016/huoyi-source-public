@@ -23,6 +23,7 @@ import 'models.dart';
 import 'tvbox_config.dart';
 import 'intro_outro_skip.dart';
 import 'playback_preferences.dart';
+import 'resume_playback.dart';
 import 'download_preferences.dart';
 import 'catalog_sort.dart';
 import 'follow_state.dart';
@@ -1435,6 +1436,156 @@ class LocalStore extends ChangeNotifier {
       });
     });
   }
+
+  // —— 分集断点续播（resumePoints）——————————————————————
+  // 续播的唯一事实源：按「来源|作品稳定标识|集号」存每集的停点，
+  // 看完（≥95%，口径见 resume_playback.dart）自动清、下次从头。
+  // 与 WatchEntry 观影记录是两套口径：历史管「看过什么」的 UI，
+  // 断点管「从哪接着播」，互不覆盖。直播来源不存不读。
+
+  Map<String, dynamic> _resumePointsData() {
+    try {
+      final raw = _string(_key('resumePoints'));
+      if (raw == null || raw.isEmpty) return {};
+      final decoded = jsonDecode(raw);
+      return decoded is Map ? Map<String, dynamic>.from(decoded) : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  /// 某集的可续秒数：无断点、已看完、只剩片尾几秒都返回 0。
+  double resumeStartFor({
+    required String source,
+    required String workId,
+    required int episodeNumber,
+  }) => resumeStartForScope(
+    resumeScopeId(source, workId),
+    episodeNumber,
+    source: source,
+  );
+
+  /// 按完整作用域读断点（作用域由调用方拼好的面用，如挂载库/竖屏 feed）。
+  double resumeStartForScope(
+    String scopeId,
+    int episodeNumber, {
+    String? source,
+  }) {
+    if (locked) return 0;
+    if (source != null && resumeScopeExcluded(source)) return 0;
+    final entry = _resumePointsData()[resumePointKey(scopeId, episodeNumber)];
+    if (entry is! Map) return 0;
+    final position = (entry['position'] as num?)?.toDouble() ?? 0;
+    final duration = (entry['duration'] as num?)?.toDouble() ?? 0;
+    return resumeStartFrom(position, duration);
+  }
+
+  /// 落一集断点：位置 ≤0 或已看完（≥95%）都转为删除该点。
+  Future<void> saveResumePoint({
+    required String source,
+    required String workId,
+    required int episodeNumber,
+    required double position,
+    required double duration,
+  }) => saveResumePointForScope(
+    resumeScopeId(source, workId),
+    episodeNumber,
+    position: position,
+    duration: duration,
+    source: source,
+  );
+
+  /// 按完整作用域落断点。
+  Future<void> saveResumePointForScope(
+    String scopeId,
+    int episodeNumber, {
+    required double position,
+    required double duration,
+    String? source,
+  }) {
+    if (source != null && resumeScopeExcluded(source)) {
+      return Future<void>.value();
+    }
+    final epoch = _epoch;
+    return _queue(() async {
+      if (locked || epoch != _epoch) return;
+      final data = _resumePointsData();
+      final key = resumePointKey(scopeId, episodeNumber);
+      if (position <= 0 || resumeIsFinished(position, duration)) {
+        if (data.remove(key) == null) return;
+      } else {
+        data[key] = {
+          'position': position,
+          'duration': duration,
+          'updatedAt': DateTime.now().millisecondsSinceEpoch,
+        };
+        // 上限 500 条，超出按 updatedAt 淘汰最旧的。
+        if (data.length > 500) {
+          final keys = data.keys.toList()
+            ..sort((a, b) {
+              int stamp(String k) {
+                final e = data[k];
+                return e is Map ? (e['updatedAt'] as num?)?.toInt() ?? 0 : 0;
+              }
+
+              return stamp(a).compareTo(stamp(b));
+            });
+          for (final extra in keys.take(data.length - 500)) {
+            data.remove(extra);
+          }
+        }
+      }
+      await _commit({_key('resumePoints'): jsonEncode(data)});
+    });
+  }
+
+  /// 全部「还能续」的断点快照（继续观看类呈现用，只读）：看完
+  /// （≥95%）、只剩片尾、直播来源的点按政策不算，不回。
+  List<ResumePointSnapshot> resumePointsSnapshot() {
+    if (locked) return const [];
+    final result = <ResumePointSnapshot>[];
+    for (final e in _resumePointsData().entries) {
+      final value = e.value;
+      if (value is! Map) continue;
+      final key = e.key;
+      final epAt = key.lastIndexOf('|ep:');
+      if (epAt < 0) continue;
+      final episode = int.tryParse(key.substring(epAt + 4)) ?? 0;
+      final scopeId = key.substring(0, epAt);
+      final split = scopeId.indexOf('|');
+      if (split < 0) continue;
+      final source = scopeId.substring(0, split);
+      if (resumeScopeExcluded(source)) continue;
+      final position = (value['position'] as num?)?.toDouble() ?? 0;
+      final duration = (value['duration'] as num?)?.toDouble() ?? 0;
+      if (resumeStartFrom(position, duration) <= 0) continue;
+      result.add(
+        ResumePointSnapshot(
+          scopeId: scopeId,
+          source: source,
+          workId: scopeId.substring(split + 1),
+          episodeNumber: episode,
+          position: position,
+          duration: duration,
+          updatedAtMs: (value['updatedAt'] as num?)?.toInt() ?? 0,
+        ),
+      );
+    }
+    return result;
+  }
+
+  /// 显式清一集断点（播完事件用，与 save 的看完转删等价）。
+  Future<void> clearResumePoint({
+    required String source,
+    required String workId,
+    required int episodeNumber,
+  }) => saveResumePoint(
+    source: source,
+    workId: workId,
+    episodeNumber: episodeNumber,
+    position: 0,
+    duration: 0,
+  );
 
   Future<void> clearHistory() {
     final epoch = _epoch;

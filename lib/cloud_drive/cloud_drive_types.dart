@@ -120,7 +120,7 @@ const _imageExtensions = <String>{
   'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'avif', 'heic', 'heif',
 };
 const _subtitleExtensions = <String>{
-  'srt', 'ass', 'ssa', 'vtt', 'sub', 'smi', 'sbv', 'lrc',
+  'srt', 'ass', 'ssa', 'vtt', 'sub', 'idx', 'smi', 'sbv', 'lrc',
 };
 
 /// 文件扩展名（小写、不带点）；没有扩展名时为空。

@@ -60,9 +60,80 @@ String inferSubtitleFormat(String url) {
   final dot = path.lastIndexOf('.');
   if (dot < 0 || dot == path.length - 1) return '';
   final ext = path.substring(dot + 1).toLowerCase();
-  return const {'srt', 'vtt', 'ass', 'ssa', 'ttml', 'xml', 'lrc'}.contains(ext)
+  return const {
+    'srt',
+    'vtt',
+    'ass',
+    'ssa',
+    'ttml',
+    'xml',
+    'lrc',
+    'sub',
+    'idx',
+  }.contains(ext)
       ? ext
       : '';
+}
+
+/// 一条字幕的实际格式：源给了 format 用 format，没给按地址推断。
+String effectiveSubtitleFormat(SubtitleSource sub) {
+  if (sub.format.isNotEmpty) return sub.format.toLowerCase();
+  return inferSubtitleFormat(sub.url);
+}
+
+/// 是否只有 MPV 核能解的外挂字幕（.sub/.idx：MicroDVD 与 VobSub 系）。
+/// EXO 无 MicroDVD/VobSub 解析器且无外挂递交口，IJK 插件层零字幕
+/// 代码，两核拿到这类字幕都出不来，界面据此提示切 MPV。
+bool subtitleRequiresMpv(SubtitleSource sub) {
+  final format = effectiveSubtitleFormat(sub);
+  return format == 'sub' || format == 'idx';
+}
+
+String _subtitleUrlDir(String url) {
+  var path = url.trim();
+  final query = path.indexOf('?');
+  if (query >= 0) path = path.substring(0, query);
+  final slash = path.lastIndexOf('/');
+  return slash >= 0 ? path.substring(0, slash + 1) : '';
+}
+
+String _subtitleUrlBase(String url) {
+  var path = url.trim();
+  final query = path.indexOf('?');
+  if (query >= 0) path = path.substring(0, query);
+  final slash = path.lastIndexOf('/');
+  final name = slash >= 0 ? path.substring(slash + 1) : path;
+  final dot = name.lastIndexOf('.');
+  return (dot > 0 ? name.substring(0, dot) : name).toLowerCase();
+}
+
+/// 递交 MPV 前的 VobSub 配对改写：[sub] 是 .sub 且同源列表 [all] 里
+/// 有同目录、同基名的 .idx 时，改递那条 .idx（mpv 认 idx、按它找
+/// 同名 .sub 读位图）；没有配对时原样返回——单文件 .sub 按
+/// MicroDVD 文本路递交，不许把真 MicroDVD 误改成 idx。
+/// 返回的条目 url/format 换成 idx 的，name/lang 沿用 [sub] 的
+/// （菜单身份仍由调用方按原条目记，不受影响）。
+SubtitleSource mpvDeliverySource(
+  SubtitleSource sub,
+  List<SubtitleSource> all,
+) {
+  if (effectiveSubtitleFormat(sub) != 'sub') return sub;
+  final dir = _subtitleUrlDir(sub.url);
+  final base = _subtitleUrlBase(sub.url);
+  if (base.isEmpty) return sub;
+  for (final candidate in all) {
+    if (candidate.url == sub.url) continue;
+    if (effectiveSubtitleFormat(candidate) != 'idx') continue;
+    if (_subtitleUrlDir(candidate.url) != dir) continue;
+    if (_subtitleUrlBase(candidate.url) != base) continue;
+    return SubtitleSource(
+      url: candidate.url,
+      name: sub.name,
+      lang: sub.lang,
+      format: 'idx',
+    );
+  }
+  return sub;
 }
 
 /// 归一一条 subs 元素；形态不合法（无地址）时返回 null。

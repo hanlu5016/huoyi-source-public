@@ -610,29 +610,6 @@ class _ActressListPageState extends State<ActressListPage> {
     }
   }
 
-  /// 兜底被权限挡住时的「去授权」：打开系统「所有文件访问
-  /// 权限」设置页；回来后用户点「重新检测」生效（不自动重查，
-  /// 免得设置页还没关就抢跑）。
-  Future<void> _requestFallbackPermission() async {
-    await ActressMytvBind.instance.requestPermission();
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('在系统设置里给火蚁TV开启「所有文件访问权限」，回来点「重新检测」')),
-    );
-  }
-
-  /// 兜底「重新检测」：先刷新 MYTV 绑定（授权后绑定口径会变），
-  /// 再强制重读数据库——兜底这时能挂上就挂上，名单随之切回
-  /// 本地＋JavDB 合并。
-  Future<void> _recheckFallback() async {
-    try {
-      await ActressMytvBind.instance.ensureBound(refresh: true);
-    } catch (_) {
-      // 绑定刷新失败不挡重读：重读里会再探一次。
-    }
-    await _manualReloadDb();
-  }
-
   /// .sql 导入（2026-11-25 用户令）：设置里选 .sql / .sql.gz 文件，
   /// 导进临时库、校验四项（作品/人数/播放地址/封面/头像）通过后才
   /// 换掉内部工作库（先备份 .bak）。导完清缓存、重读列表。
@@ -750,6 +727,8 @@ class _ActressListPageState extends State<ActressListPage> {
           dbPath: dbPath,
           closeDatabase: _db.close,
           reloadDatabase: _manualReloadDb,
+          repository: widget.repository,
+          store: widget.store,
         ),
       ),
     );
@@ -1925,82 +1904,6 @@ class _ActressListPageState extends State<ActressListPage> {
   /// 不挡名单。导入成功后 _noLibraryDb 转假，本条自动消失、
   /// 名单切回本地＋JavDB 合并。
   Widget _buildNoDbStrip(ColorScheme colors) {
-    // 兜底被权限挡住（2026-11-29 对齐凡人）：MYTV/db 可能放着
-    // .db、但没给「所有文件访问权限」读不到——这时不许只说
-    // 「还没有导入」，要把缺的权限和出路摆出来（去授权＋重新
-    // 检测）。这是错误态，清楚优先于细条的单行口径。
-    final blockedNote = _db.openFallbackBlockedNote;
-    if (blockedNote != null) {
-      return Container(
-        key: const ValueKey('actress-list-fallback-blocked-strip'),
-        margin: const EdgeInsets.fromLTRB(12, 4, 12, 4),
-        padding: const EdgeInsets.fromLTRB(10, 6, 2, 2),
-        decoration: BoxDecoration(
-          color: colors.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(
-                  Icons.lock_outline_rounded,
-                  size: 15,
-                  color: colors.onSurfaceVariant,
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    blockedNote,
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            Row(
-              children: [
-                TextButton(
-                  key: const ValueKey('actress-list-fallback-grant'),
-                  style: TextButton.styleFrom(
-                    minimumSize: const Size(0, 28),
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  onPressed: () => unawaited(_requestFallbackPermission()),
-                  child: const Text('去授权', style: TextStyle(fontSize: 12)),
-                ),
-                TextButton(
-                  key: const ValueKey('actress-list-fallback-recheck'),
-                  style: TextButton.styleFrom(
-                    minimumSize: const Size(0, 28),
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  onPressed: () => unawaited(_recheckFallback()),
-                  child: const Text('重新检测', style: TextStyle(fontSize: 12)),
-                ),
-                TextButton(
-                  key: const ValueKey('actress-list-no-db-manage'),
-                  style: TextButton.styleFrom(
-                    minimumSize: const Size(0, 28),
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  onPressed: () => unawaited(_openDbManagePage()),
-                  child: const Text('数据库管理', style: TextStyle(fontSize: 12)),
-                ),
-              ],
-            ),
-          ],
-        ),
-      );
-    }
     return Container(
       key: const ValueKey('actress-list-no-db-strip'),
       margin: const EdgeInsets.fromLTRB(12, 4, 12, 4),

@@ -21,13 +21,15 @@ const Set<String> uncensoredPrefixes = {
 'RHJ',
 };
 
-/// 素人厂牌前缀（MGStage 系数字前缀系列的字母段）。
+/// 素人厂牌前缀（MGStage 系数字前缀系列的字母段；GANA 与
+/// GANZ 是同发行商的姊妹系列，同列）。
 const Set<String> amateurPrefixes = {
 'SIRO',
 'LUXU',
 'ARA',
 'MAAN',
 'MIUM',
+'GANA',
 'GANZ',
 'NAMA',
 'MYWIFE',

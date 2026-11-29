@@ -614,10 +614,43 @@ class MagnetEngineService {
   MagnetEngineClient clientFor(MagnetEngineEndpoint endpoint) =>
       HttpMagnetEngineClient(endpoint, client: _httpClient);
 
+  /// 进程级单飞的一趟「确保在跑」：预热与点击播放并发时共享
+  /// 同一趟，startService 只发一次；这一趟完结即清，进程后续
+  /// 死掉时下一趟重新走全程（内含健康快路，不重复拉进程）。
+  static Future<MagnetEngineEndpoint?>? _ensureInflight;
+  static MagnetEngineService? _ensureOwner;
+
   /// 确保引擎在跑：已装且开关开才动作；已有健康端点直接用；
   /// 否则拉起进程、轮询端点文件（约 10 秒）、再按尖刺兜底
   /// 条件 2 做 3 次健康检查（每次间隔 1 秒）。失败回 null。
   Future<MagnetEngineEndpoint?> ensureRunning() async {
+    final inflight = _ensureInflight;
+    if (inflight != null) {
+      final owner = _ensureOwner;
+      final endpoint = await inflight;
+      if (endpoint == null && lastError.isEmpty) {
+        final ownerError = owner?.lastError ?? '';
+        if (ownerError.isNotEmpty) lastError = ownerError;
+      }
+      return endpoint;
+    }
+    final future = _ensureRunningImpl().then<MagnetEngineEndpoint?>(
+      (endpoint) => endpoint,
+      onError: (_) => null,
+    );
+    _ensureInflight = future;
+    _ensureOwner = this;
+    try {
+      return await future;
+    } finally {
+      if (identical(_ensureInflight, future)) {
+        _ensureInflight = null;
+        _ensureOwner = null;
+      }
+    }
+  }
+
+  Future<MagnetEngineEndpoint?> _ensureRunningImpl() async {
     lastError = '';
     final soFile = await _store.engineSoFile();
     if (soFile == null) {
@@ -688,5 +721,28 @@ class MagnetEngineService {
     } catch (_) {
       // 停不掉不拦：进程随 App 退出自然清。
     }
+  }
+}
+
+/// 播前预热（2026-11-30，Yumilo 回环预热吸收）：详情页已确认
+/// 这部作品有磁力线、且引擎装好开着时，在用户点播放之前先把
+/// :magnet 进程拉起来探活——点播时 ensureRunning 走「端点在
+/// 且健康」的快路，跳过拉进程＋轮询端点＋多轮健康检查整段。
+/// 只拉进程、不预下载任何内容；失败全程静默（点播时照常走
+/// 原冷启路兜底）；与点播并发时经 ensureRunning 的进程级单
+/// 飞共享同一趟，不重复拉进程。进程拉起后不随页面退出停
+/// （stop 只在关开关/卸载时调），后续点播一直复用。
+void prewarmMagnetEngine() {
+  unawaited(_prewarmMagnetEngine());
+}
+
+Future<void> _prewarmMagnetEngine() async {
+  try {
+    final store = MagnetEngineStore();
+    if (await store.engineSoFile() == null) return;
+    if (!await store.isEnabled()) return;
+    await MagnetEngineService(store: store).ensureRunning();
+  } catch (_) {
+    // 预热失败不拦任何事：点播路径自有冷启兜底。
   }
 }

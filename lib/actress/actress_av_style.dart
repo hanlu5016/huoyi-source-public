@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
 
+import 'actress_magnet_enrich.dart';
+import 'actress_models.dart';
+
 /// AvPlay 式浅色样式（2026-11-26 用户发四张真机截图 + 反编
 /// 译源码规格表 UI_SPEC.md 定版）：白底、近黑字、红色点缀、
 /// 圆角卡。演员库模块的作品列表 / 演员列表 / 女优详情 / 作
@@ -192,6 +195,12 @@ class AvWorkCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 磁力哈希串永不露名（2026-11-29 铁律）：番号栏位是哈
+    // 希就改显标题里提出来的真番号（提不出就当没有番号），
+    // 占位框与番号标签都不许印哈希；标题按真标题→真番号
+    // →占位清洗。
+    final displayCode = magnetCardDisplayCode(rawCode: code, title: title);
+    final displayTitle = magnetSafeDisplayTitle(title, displayCode);
     return InkWell(
       onTap: onTap,
       borderRadius: BorderRadius.circular(8),
@@ -210,7 +219,7 @@ class AvWorkCard extends StatelessWidget {
                     child: cover.isEmpty
                         ? Center(
                             child: Text(
-                              code.isEmpty ? 'NV' : code,
+                              displayCode.isEmpty ? 'NV' : displayCode,
                               style: const TextStyle(
                                 color: AvStyle.dim,
                                 fontSize: 11,
@@ -270,7 +279,7 @@ class AvWorkCard extends StatelessWidget {
           ),
           const SizedBox(height: 6),
           Text(
-            title,
+            displayTitle,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(
@@ -284,7 +293,7 @@ class AvWorkCard extends StatelessWidget {
             children: [
               Flexible(
                 child: Text(
-                  code,
+                  displayCode,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(

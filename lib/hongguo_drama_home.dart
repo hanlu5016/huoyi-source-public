@@ -569,6 +569,9 @@ class _HongguoDramaHomeState extends State<HongguoDramaHome>
         episode: _episode,
         position: _player.position,
       );
+      // 会话内的 _resume 之外再落一份持久断点：进程被杀后回来，
+      // feed 与红果播放页都能按它续上。
+      _persistFeedResumePoint();
     }
     _pages.dispose();
     _player.dispose();
@@ -730,7 +733,28 @@ class _HongguoDramaHomeState extends State<HongguoDramaHome>
     }
   }
 
+  /// 把 feed 当前正在播的这部这集的断点落盘（与红果播放页共用
+  /// 同一存储）：切走一部、离开页面时各存一次，进程被杀也不丢。
+  void _persistFeedResumePoint() {
+    if (_videos.isEmpty || !_player.hasVideo) return;
+    final drama = _videos[_index.clamp(0, _videos.length - 1)];
+    final detail = _details[_keyFor(drama)];
+    if (detail == null || detail.episodes.isEmpty) return;
+    final episodeIndex = _episode.clamp(0, detail.episodes.length - 1);
+    unawaited(
+      widget.store.saveResumePoint(
+        source: drama.source,
+        workId: drama.id,
+        episodeNumber: detail.episodes[episodeIndex].number,
+        position: _player.position,
+        duration: _player.duration,
+      ),
+    );
+  }
+
   void _onPageChanged(int index) {
+    // 翻页前先把上一部的断点落盘（此刻 _index/_episode 还是旧的）。
+    _persistFeedResumePoint();
     // 翻页即作废上一部的试播（含重试等待），新一部的试播另起 token。
     _playToken++;
     setState(() {
@@ -785,8 +809,17 @@ class _HongguoDramaHomeState extends State<HongguoDramaHome>
         setState(() => _episode = startIndex);
       }
       if (!mounted || token != _playToken) return;
-      final start = _startPosition;
+      var start = _startPosition;
       _startPosition = 0;
+      if (start <= 0) {
+        // 记忆播放：进程重启后会话内的 _resume 已丢，按持久断点
+        // 续上（断点与红果播放页共用同一存储、同一集号口径）。
+        start = widget.store.resumeStartFor(
+          source: drama.source,
+          workId: drama.id,
+          episodeNumber: detail.episodes[startIndex].number,
+        );
+      }
       // 上一轮试播失败的提示清掉，成功播起来后不再显示。
       if (_detailError != null) {
         setState(() => _detailError = null);

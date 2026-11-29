@@ -26,10 +26,12 @@ import 'package:moyi/xigua/cross_source_search.dart';
 import 'package:moyi/danmaku_controller.dart';
 import 'package:moyi/danmaku_overlay.dart';
 import 'package:moyi/follow_state.dart';
+import 'package:moyi/resume_playback.dart';
 import 'package:moyi/glass_panel.dart';
 import 'package:moyi/jar_bridge.dart';
 import 'package:moyi/intro_outro_skip.dart';
 import 'package:moyi/local_store.dart';
+import 'package:moyi/picture_in_picture_policy.dart';
 import 'package:moyi/ijk_video_pane.dart';
 import 'package:moyi/models.dart';
 import 'package:moyi/player_core.dart';
@@ -74,6 +76,7 @@ class XiguaPlayerScreen extends StatefulWidget {
     this.localOnly = false,
     this.allowOnlineFallback = true,
     this.mediaId,
+    this.resumeScopeId,
     this.playerFactory,
     this.videoBuilder,
     this.searchKeyword = '',
@@ -88,6 +91,10 @@ class XiguaPlayerScreen extends StatefulWidget {
   final bool localOnly;
   final bool allowOnlineFallback;
   final String? mediaId;
+
+  /// 断点续播作用域覆盖：与 guo 播放器同语义，detail 的 drama.id
+  /// 与作品稳定标识不一致时由调用方传宿主作用域。缺省现拼。
+  final String? resumeScopeId;
   final AppRepository repository;
   final LocalStore store;
   final String searchKeyword;
@@ -652,6 +659,13 @@ class _PlayerScreenState extends State<XiguaPlayerScreen>
         final active = arguments is Map && arguments['active'] == true;
         _setPictureInPictureStatus(active: active, delayHiddenPause: !active);
       }
+      if (call.method == 'pictureInPictureAction') {
+        // 小窗播放/暂停按钮：已在目标态时不动（政策层判定）。
+        final action = pipRemoteActionFromArguments(call.arguments);
+        if (pipActionNeedsToggle(action, playing: _enginePlaying)) {
+          _togglePlayback();
+        }
+      }
     });
     unawaited(_refreshPictureInPictureStatus());
   }
@@ -682,25 +696,27 @@ class _PlayerScreenState extends State<XiguaPlayerScreen>
     if (defaultTargetPlatform != TargetPlatform.android || _television) {
       return;
     }
+    final playing = _enginePlaying;
     final enabled =
         _pictureInPictureSupported &&
         widget.store.playbackPreferences.autoPictureInPicture &&
+        playing &&
         !_closed;
-    final rawRatio = _aspectRatio.isFinite && _aspectRatio > 0
-        ? _aspectRatio
-        : 16 / 9;
-    final ratio = rawRatio.clamp(1 / 2.39, 2.39).toDouble();
-    final width = ratio >= 1 ? (1000 * ratio).round() : 1000;
-    final height = ratio >= 1 ? 1000 : (1000 / ratio).round();
-    final key = '$enabled:$width:$height';
+    final arguments = pipConfigureArguments(
+      enabled: enabled,
+      playing: playing,
+      aspectRatio: _aspectRatio,
+    );
+    final key =
+        '${arguments['enabled']}:${arguments['playing']}:'
+        '${arguments['width']}:${arguments['height']}';
     if (key == _pictureInPictureSyncKey) return;
     _pictureInPictureSyncKey = key;
     try {
-      await AppDevice.channel.invokeMethod<void>('configurePictureInPicture', {
-        'enabled': enabled,
-        'width': width,
-        'height': height,
-      });
+      await AppDevice.channel.invokeMethod<void>(
+        'configurePictureInPicture',
+        arguments,
+      );
     } on PlatformException {
     } on MissingPluginException {}
   }
@@ -803,12 +819,9 @@ class _PlayerScreenState extends State<XiguaPlayerScreen>
       return;
     }
     _interactions.cancel();
-    final rawRatio = _aspectRatio.isFinite && _aspectRatio > 0
-        ? _aspectRatio
-        : 16 / 9;
-    final ratio = rawRatio.clamp(1 / 2.39, 2.39).toDouble();
-    final width = ratio >= 1 ? (1000 * ratio).round() : 1000;
-    final height = ratio >= 1 ? 1000 : (1000 / ratio).round();
+    final pipSize = pipAspectSize(_aspectRatio);
+    final width = pipSize.width;
+    final height = pipSize.height;
     _setPictureInPictureStatus(requested: true);
     await WidgetsBinding.instance.endOfFrame;
     if (!mounted || _closed) return;
@@ -1329,6 +1342,49 @@ class _PlayerScreenState extends State<XiguaPlayerScreen>
     _syncDanmaku();
   }
 
+  /// 本次播放的断点作用域（与 guo 播放器同口径，存读同键）。
+  String get _resumeScope =>
+      widget.resumeScopeId ??
+      resumeScopeId(widget.detail.drama.source, widget.detail.drama.id);
+
+  String? _lastResumePointKey;
+  double? _lastResumePointPosition;
+
+  /// 顺带落分集断点：增量不到 5 秒不重复写盘，flush（播完/退出
+  /// 的强制保存）与看完转删除不受节流。口径与 guo 播放器一致。
+  void _writeResumePoint(
+    double position,
+    double duration, {
+    required bool flush,
+  }) {
+    if (_openedIndex < 0 || _openedIndex >= widget.detail.episodes.length) {
+      return;
+    }
+    final episode = widget.detail.episodes[_openedIndex];
+    final key = resumePointKey(_resumeScope, episode.number);
+    final finished = resumeIsFinished(position, duration);
+    if (!flush &&
+        !finished &&
+        _lastResumePointKey == key &&
+        _lastResumePointPosition != null &&
+        (position - _lastResumePointPosition!).abs() < 5) {
+      return;
+    }
+    _lastResumePointKey = key;
+    _lastResumePointPosition = position;
+    unawaited(
+      widget.store
+          .saveResumePointForScope(
+            _resumeScope,
+            episode.number,
+            position: position,
+            duration: duration,
+            source: widget.detail.drama.source,
+          )
+          .catchError((Object _) {}),
+    );
+  }
+
   Future<void> _saveProgress({bool flush = false}) async {
     if (_openedIndex < 0 || widget.store.profileEpoch != _profileEpoch) {
       return;
@@ -1367,7 +1423,9 @@ class _PlayerScreenState extends State<XiguaPlayerScreen>
           completedEpisodes: sample.episodes,
         );
         RecommendationService.current?.observe(entry);
-      } else {
+      }
+      _writeResumePoint(position, duration, flush: flush);
+      if (widget.mediaId != null) {
         await store.saveMediaWatch(
           widget.mediaId!,
           entry,
@@ -1446,6 +1504,14 @@ class _PlayerScreenState extends State<XiguaPlayerScreen>
         index < 0 ||
         index >= widget.detail.episodes.length) {
       return;
+    }
+    // 记忆播放：与 guo 播放器同一口径——主动起播没给位置时按断点续。
+    if (position <= 0 && recoveryAction == null && !continueChain) {
+      position = widget.store.resumeStartForScope(
+        _resumeScope,
+        widget.detail.episodes[index].number,
+        source: widget.detail.drama.source,
+      );
     }
     position = _applyIntroSkip(position);
     final earlyNonVideo = nonVideoFromEpisode(widget.detail.episodes[index]);
@@ -1691,12 +1757,14 @@ class _PlayerScreenState extends State<XiguaPlayerScreen>
             final subIndex = chooseDefaultSubtitle(plan.subs);
             if (subIndex >= 0) {
               final sub = plan.subs[subIndex];
+              // 与主播放器同口径：.sub 有同名 .idx 时改递 idx。
+              final deliver = mpvDeliverySource(sub, plan.subs);
               try {
                 await _player.setSubtitleTrack(
                   SubtitleTrack.uri(
-                    sub.url,
-                    title: sub.name,
-                    language: sub.lang,
+                    deliver.url,
+                    title: deliver.name,
+                    language: deliver.lang,
                   ),
                 );
               } catch (_) {}

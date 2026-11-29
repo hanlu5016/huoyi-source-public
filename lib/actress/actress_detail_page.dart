@@ -7,6 +7,7 @@ import 'actress_av_style.dart';
 import 'actress_database.dart';
 import 'actress_film_library.dart';
 import 'actress_json_fallback.dart';
+import 'actress_line_reservation.dart';
 import 'actress_models.dart';
 import 'javdb_actress_merge.dart';
 import 'javdb_api.dart';
@@ -792,6 +793,15 @@ class _ActressDetailPageState extends State<ActressDetailPage> {
     // nextLineOnExhausted，在报错屏点“重试”时调 onRetryProbe。
     final triedUrls = <String>{_detailPlayUrl(firstDetail)};
     var verifiedCursor = 0;
+    // 预约线路（2026-11-30 预约切线）：用户给这部作品指定
+    // 过备选线路时，换线链先出它（见 nextLine 第 0 步）。
+    // 读取不堵开页：进页时就起跑，nextLine 真被调时才等
+    // 它落定；读不到当没预约，链行为逐字不变。
+    final reservedLineFuture = ActressLineReservation().reservationFor(
+      currentWork.codeDisplay.isNotEmpty
+          ? currentWork.codeDisplay
+          : currentWork.codeKey,
+    );
     Future<DetailNextLine?> nextLine() async {
       // 1. 已验活线路（竞速各路，落败方的线路也算）按到达
       // 顺序逐条出；还没有新的就等竞速全部收尾（最多等
@@ -802,6 +812,23 @@ class _ActressDetailPageState extends State<ActressDetailPage> {
           raceSettled.future,
           Future<void>.delayed(const Duration(seconds: 10)),
         ]);
+      }
+      // 预约线路第一顺位（2026-11-30）：已验活线路里
+      // 有用户给这部作品指定的备选就先出它，不等上面的
+      // 到达序；没有、对不上、或已经试过，落回下面的到
+      // 达序。预约读取在本步才 await，竞速等待已在上面
+      // 走完，不额外加延迟。
+      final reserved = await reservedLineFuture;
+      final reservedIndex = reservedVerifiedLineIndex(
+        verifiedLines,
+        reservedSource: reserved?.sourceId ?? '',
+        triedUrls: triedUrls,
+        urlOf: _detailPlayUrl,
+      );
+      if (reservedIndex >= 0) {
+        final line = verifiedLines[reservedIndex];
+        triedUrls.add(_detailPlayUrl(line));
+        return (detail: line, episodeIndex: 0);
       }
       while (verifiedCursor < verifiedLines.length) {
         final line = verifiedLines[verifiedCursor++];

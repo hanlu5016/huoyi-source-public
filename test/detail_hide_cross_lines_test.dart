@@ -209,9 +209,16 @@ void main() {
         store: store,
         avId: avId,
         queue: [_cand('avdb', 100)],
+        // 候选晚到：先验未开播时海报播放区原样在，再验接
+        // 入开播后播放器出现。定版布局里内嵌播放器开播即
+        // 顶替海报区（播放器固定头区、海报只在未开播时作
+        // 滚动首项），两者不同时在树上——旧断言要求并存，
+        // 与定版布局矛盾，2026-11-30 定性后改两段断言。
+        delay: const Duration(seconds: 10),
       ),
     );
-    await settle(tester);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
     // 隐藏的：跨站选线路条、在线线路名单组件、在线播放页
     // 签、逐家状态文案、手动查询入口，一件都不许在。
     expect(find.byType(CrossSiteProbeSection), findsNothing);
@@ -221,10 +228,15 @@ void main() {
     expect(find.text('点击查询'), findsNothing);
     expect(find.text('已找到 · 点播'), findsNothing);
     expect(find.text('在线线路'), findsNothing);
-    // 不隐藏的：海报播放区与内嵌播放器原样在（搜到的最快
-    // 线已自动接入开播）。
+    // 不隐藏的：未开播时海报播放区原样在，播放器还没出现。
     expect(find.byKey(const ValueKey('detail-poster-play')), findsOneWidget);
+    expect(find.byType(PlayerScreen), findsNothing);
+    // 候选回来自动接入开播：播放器出现，隐藏项仍不在。
+    await tester.pump(const Duration(seconds: 25));
+    await tester.pump();
     expect(find.byType(PlayerScreen), findsOneWidget);
+    expect(find.byType(CrossSiteProbeSection), findsNothing);
+    expect(find.text('点击查询'), findsNothing);
   });
 
   testWidgets('测速取最快：慢的先回不接入，最快的当主线、其余追加，成功落缓存带测速', (

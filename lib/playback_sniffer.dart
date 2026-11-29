@@ -19,7 +19,7 @@ class MediaSniffer {
   );
 
   static final RegExp auxUrlPattern = RegExp(
-    r'''https?://[^\s"'<>\\]+?\.(?:vtt|ass|srt)(?:\?[^\s"'<>\\]*)?''',
+    r'''https?://[^\s"'<>\\]+?\.(?:vtt|ass|srt|sub)(?:\?[^\s"'<>\\]*)?''',
     caseSensitive: false,
   );
 
@@ -96,9 +96,9 @@ class MediaSniffer {
   window.__sniffedMedia = [];
   window.__sniffedAux = [];
   var pattern = /\.(m3u8|mpd|mp4|m4v|mov|flv|m4s|webm|m4a|aac|mp3|wav|ogg)(\?|#|$)/i;
-  var auxPattern = /\.(vtt|ass|srt)(\?|#|$)/i;
+  var auxPattern = /\.(vtt|ass|srt|sub)(\?|#|$)/i;
   var textPattern = /https?:\/\/[^\s"'<>\\]+?\.(?:m3u8|mpd|mp4|m4v|mov|flv|m4s|webm|m4a|aac|mp3|wav|ogg)(?:\?[^\s"'<>\\]*)?/gi;
-  var auxTextPattern = /https?:\/\/[^\s"'<>\\]+?\.(?:vtt|ass|srt)(?:\?[^\s"'<>\\]*)?/gi;
+  var auxTextPattern = /https?:\/\/[^\s"'<>\\]+?\.(?:vtt|ass|srt|sub)(?:\?[^\s"'<>\\]*)?/gi;
   function report(url) {
     if (typeof url !== 'string' || !pattern.test(url)) return;
     if (window.__sniffedMedia.indexOf(url) < 0) window.__sniffedMedia.push(url);

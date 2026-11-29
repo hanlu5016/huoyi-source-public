@@ -17,6 +17,7 @@ import 'core_bridge.dart';
 import 'cloud_drive/cloud_115_offline.dart';
 import 'cloud_drive/cloud_drive_types.dart';
 import 'local_store.dart';
+import 'resume_playback.dart';
 import 'models.dart';
 import 'package:media_kit/media_kit.dart';
 
@@ -39,8 +40,12 @@ import 'tmdb/tmdb_config.dart';
 import 'tmdb/tmdb_metadata.dart';
 import 'tmdb/tmdb_service.dart';
 import 'viewing_experience_settings.dart';
+import 'magnet_engine_service.dart';
 import 'actress/actress_avatar.dart';
 import 'actress/actress_line_cache.dart';
+import 'actress/actress_line_reservation.dart';
+import 'actress/actress_magnet_enrich.dart';
+import 'actress/actress_magnet_play.dart';
 import 'actress/actress_models.dart';
 import 'actress/actress_online_detail.dart';
 import 'actress/actress_online_lines.dart';
@@ -100,10 +105,12 @@ class DetailScreen extends StatefulWidget {
     this.pan115Gateway,
     this.dbCastLoader,
     this.dbEntryLoader,
+    this.localMagnetLoader,
     this.codeLineChainBuilder,
     this.codeLineOnlineProbe,
     this.codeLineSlowProbe,
     this.lineCache,
+    this.lineReservation,
   });
   final Drama drama;
   final AppRepository repository;
@@ -163,6 +170,11 @@ class DetailScreen extends StatefulWidget {
   /// code_meta_section 的 dbEntryForCode 真库。
   final Future<DbCodeEntry?> Function(String code)? dbEntryLoader;
 
+  /// 测试注入：按番号捞这部作品在已导入库里自带的磁力地址
+  /// （详情页磁力线路，见 _loadLocalMagnets）；不传走
+  /// actress_magnet_enrich 的 localMagnetUrlsForCode 真库。
+  final Future<List<String>> Function(String code)? localMagnetLoader;
+
   /// 测试注入：无线路作品的跨站搜线链构造（见
   /// _attachCodeLines）；不传时用 [ActressPlayChain] 真链
   /// （跨站探活 + resolve 预检 + 直链验活的既有竞速口径）。
@@ -185,6 +197,12 @@ class DetailScreen extends StatefulWidget {
   /// 时用共享的 SharedPreferences 后端一份。缓存全部操作
   /// 吞错，不挡详情页。
   final ActressLineCache? lineCache;
+
+  /// 测试注入：作品预约线路存储（2026-11-30 用户令：预
+  /// 约切线——用户给作品指定一条备选线路，播中判死第一
+  /// 顺位切它）；不传时用共享的 SharedPreferences 后端
+  /// 一份。全部操作吞错，不挡详情页。
+  final ActressLineReservation? lineReservation;
   @override
   State<DetailScreen> createState() => _DetailScreenState();
 }
@@ -222,6 +240,16 @@ class _DetailScreenState extends State<DetailScreen> {
   /// 线路缓存（见 widget.lineCache）：搜线/缓存线路的读、
   /// 播放成功回写、死线删除都走它。
   late final ActressLineCache _lineCache = widget.lineCache ?? ActressLineCache();
+
+  /// 预约线路存储（见 widget.lineReservation）：用户给这
+  /// 部作品指定的备选线路，播中判死时第一顺位切它（见
+  /// _switchToNextCodeLine）。
+  late final ActressLineReservation _lineReservation =
+      widget.lineReservation ?? ActressLineReservation();
+
+  /// 本页作品的预约线路（进页时按番号从存储读回）：没设
+  /// 过为 null；切线顺序与「备选线路」行都按它走。
+  ReservedActressLine? _reservedLine;
 
   /// 本页作品番号（extractAvId 的展示形）：_attachCodeLines
   /// 起跑时记下，保存/失效钩子按它读写缓存（缓存内部再归一）。
@@ -267,6 +295,13 @@ class _DetailScreenState extends State<DetailScreen> {
 
   /// 已经顶上过又死了的备选来源（防同一条死线反复顶）。
   final Set<String> _triedBackupSources = {};
+
+  /// 本轮切线链里是否发生过预约跳线：跳线会越过中间的
+  /// 线路块，那些块没试过——预约线路自身判死后收尾时回
+  /// 头扫一遍未试块（见 _switchToNextCodeLine 末段），免
+  /// 得明明还有活线却停播。没跳过线时此旗为假、收尾不
+  /// 触发，无预约行为逐字不变。
+  bool _reservedJumpUsed = false;
 
   /// 各来源最近一次实测耗时（毫秒）：线路播成功写缓存时
   /// 带上，下次打开按速度序。
@@ -345,6 +380,18 @@ class _DetailScreenState extends State<DetailScreen> {
   bool _pan115Checked = false;
   Timer? _pan115Timer;
 
+  /// 本地库磁力线路（2026-11-29 磁力三腿接通）：这部作品在
+  /// 已导入库里自带的磁力地址（_loadLocalMagnets 按番号捞），
+  /// 非空时出「磁力」线路行（见 _localMagnetSection），点播
+  /// 走 MagnetLineLauncher——P2P 直连边下边播第一路、播不了
+  /// 自动落 115 离线链。此前磁力作品进本页只有 0 集空态、
+  /// 自带磁力从没被读过，是「有资源却不能播」的断环。
+  List<String> _localMagnets = const [];
+  bool _magnetLineBusy = false;
+  String _magnetLineStatus = '';
+  bool _p2pLineAvailable = false;
+  MagnetLineLauncher? _magnetLauncher;
+
   /// 推荐视频（本站同分类优先）：空时推荐区隐藏，不留空壳。
   List<Drama> _recommended = const [];
 
@@ -405,6 +452,14 @@ class _DetailScreenState extends State<DetailScreen> {
   @override
   void dispose() {
     _pan115Timer?.cancel();
+    // 磁力 P2P 任务：真离开详情页时停掉（播放器在本页下层时
+    // 不销毁，不会误停正在播的任务；口径同片库详情页）。
+    final coordinator = _magnetLauncher?.activeCoordinator;
+    final engineClient = coordinator?.currentClient;
+    final engineTaskId = coordinator?.currentTaskId;
+    if (engineClient != null && engineTaskId != null) {
+      unawaited(engineClient.stopTask(engineTaskId));
+    }
     _frameService.dispose();
     _detailScroll.dispose();
     widget.store.removeListener(_onStoreChanged);
@@ -715,6 +770,100 @@ class _DetailScreenState extends State<DetailScreen> {
     unawaited(_maybeSubmitPan115(avId, generation));
   }
 
+  /// 打开时按需补全（2026-11-29 21:05 总原则）：只查这一
+  /// 部、只补失效字段——标题缺失/是磁力哈希串、封面缺失才
+  /// 触发（本地同番号关联→JavDB 搜，结果落覆盖层，读取优
+  /// 先于库原值）；两样都好整路跳过、零站点请求。回来后
+  /// 只回填仍坏的字段，好字段逐字不动。播放链接失效的替
+  /// 换走跨站搜线链＋线路缓存（_attachCodeLines 与
+  /// _recordLineSuccess 既有路），磁力链失效走
+  /// MagnetLineLauncher 的 P2P→115 离线衔接。
+  Future<void> _enrichOpenedWork(Drama drama, int generation) async {
+    final titleBad =
+        drama.title.trim().isEmpty || isMagnetHashText(drama.title);
+    if (!titleBad && drama.cover.isNotEmpty) return;
+    final code = _magnetWorkAvId(drama);
+    if (code == null || code.isEmpty) return;
+    final record = await MagnetEnrichService.instance.resolveOnOpen(code);
+    if (record == null) return;
+    _applyEnrichRecord(record, generation);
+  }
+
+  /// 补全回填：只动仍失效的字段（封面仍空、标题仍缺失/
+  /// 哈希），其余逐字保留。
+  void _applyEnrichRecord(MagnetEnrichRecord record, int generation) {
+    if (!mounted || generation != _generation) return;
+    final current = _detail;
+    if (current == null) return;
+    final titleBad =
+        current.drama.title.trim().isEmpty ||
+        isMagnetHashText(current.drama.title);
+    final needsCover = current.drama.cover.isEmpty && record.cover.isNotEmpty;
+    final needsTitle = titleBad && record.title.isNotEmpty;
+    if (!needsCover && !needsTitle) return;
+    final patch = Drama(
+      id: current.drama.id,
+      source: current.drama.source,
+      title: needsTitle ? record.title : '',
+      cover: needsCover ? record.cover : '',
+    );
+    setState(() {
+      _detail = current.withDrama(current.drama.merge(patch));
+    });
+  }
+
+  /// 本页作品的番号（磁力链用）：统一 extractAvId 优先，
+  /// 提不出时走磁力兜底提取（CWPBD-07 两位数字类与
+  /// Tokyo-hot n 号，见 actress_magnet_enrich 的
+  /// magnetWorkCode）——否则用户截图点名的 CWPBD-07 磁力
+  /// 行根本不会出现。
+  String? _magnetWorkAvId(Drama drama) {
+    final byUnified = extractAvId(
+      title: drama.title,
+      id: drama.id,
+      sourceId: drama.sourceId,
+    );
+    if (byUnified != null && byUnified.isNotEmpty) return byUnified;
+    final vodId = drama.id.startsWith('whoslocal:')
+        ? drama.id.substring('whoslocal:'.length)
+        : drama.id;
+    return magnetWorkCode(
+      vodId: vodId,
+      title: drama.title,
+      rawCode: drama.tags.isNotEmpty ? drama.tags.first : '',
+    );
+  }
+
+  /// 本地库磁力装载（2026-11-29 磁力三腿接通）：按番号把这
+  /// 部作品在已导入库里自带的磁力地址捞出来（同番号主库行
+  /// 与磁力行都算），非空就出「磁力」线路行并汇入 115 自动
+  /// 离线候选。没导入库/查不到整路静默跳过；代次守卫同其
+  /// 他补充链。不挡开页（后台补充链一员）。
+  Future<void> _loadLocalMagnets(Drama drama, int generation) async {
+    final avId = _magnetWorkAvId(drama);
+    if (avId == null || avId.isEmpty) return;
+    List<String> urls;
+    try {
+      urls = await (widget.localMagnetLoader ?? localMagnetUrlsForCode)(avId);
+    } catch (_) {
+      urls = const [];
+    }
+    if (!mounted || generation != _generation || urls.isEmpty) return;
+    final p2pReady = await magnetEngineReady();
+    if (!mounted || generation != _generation) return;
+    setState(() {
+      _localMagnets = urls;
+      _p2pLineAvailable = p2pReady;
+    });
+    // 播前预热（2026-11-30）：本地磁力线已到齐且引擎可用，
+    // 先把引擎进程拉起来，用户点磁力行时不再等冷启。
+    if (p2pReady) prewarmMagnetEngine();
+    // 本地磁力到齐后 115 自动离线才有提交对象；JavDB 磁力
+    // 还没到时先由 _startPan115 的检查点放行（见
+    // _maybeSubmitPan115 的 _pan115Checked 守卫）。
+    await _maybeSubmitPan115(avId, generation);
+  }
+
   /// 115 区启动（2026-11-26）：与 JavDB 补充同一处后台链。
   /// 未登录只出一行提示、不提交不报错；网盘已存该番号文件
   /// 直接出播放行；有同番号/同 hash 的离线任务在跑就显示
@@ -777,6 +926,8 @@ class _DetailScreenState extends State<DetailScreen> {
     final key = pan115CodeKeyOf(avId);
     final hashes = {
       for (final magnet in _javdbMagnets) pan115InfoHashOf(magnet.url),
+      // 本地库磁力（2026-11-29 接通）也算同一部的任务来源。
+      for (final magnet in _localMagnets) pan115InfoHashOf(magnet),
     }..remove('');
     for (final task in tasks) {
       if (task.infoHash.isNotEmpty && hashes.contains(task.infoHash)) {
@@ -803,10 +954,15 @@ class _DetailScreenState extends State<DetailScreen> {
     final gateway = widget.pan115Gateway;
     if (gateway == null || !_pan115Checked) return;
     if (_pan115File != null || _pan115Submitted) return;
-    if (_javdbMagnets.isEmpty) return;
+    // 提交对象：作品自己库里的磁力优先（2026-11-29 磁力三
+    // 腿接通），没有才用 JavDB 磁力（原口径）。
+    final candidates = _localMagnets.isNotEmpty
+        ? _localMagnets
+        : [for (final magnet in _javdbMagnets) magnet.url];
+    if (candidates.isEmpty) return;
     try {
-      final magnet = _javdbMagnets.first;
-      final hash = pan115InfoHashOf(magnet.url);
+      final magnetUrl = candidates.first;
+      final hash = pan115InfoHashOf(magnetUrl);
       if (await gateway.findFileByCode(avId) != null) return;
       final submitted = await gateway.submittedHashes();
       if (hash.isNotEmpty && submitted.contains(hash)) {
@@ -821,7 +977,7 @@ class _DetailScreenState extends State<DetailScreen> {
         return;
       }
       final ok = await gateway
-          .submitOffline(magnet.url)
+          .submitOffline(magnetUrl)
           .timeout(const Duration(seconds: 15), onTimeout: () => false);
       if (!ok) return;
       await gateway.recordSubmitted(hash);
@@ -926,10 +1082,16 @@ class _DetailScreenState extends State<DetailScreen> {
   /// （见 _recordLineSuccess）。
   Future<void> _pushDirectDetail(DramaDetail detail) async {
     _frameService.cancel();
+    // 直达详情的 drama.id 是临时拼的（pan115:<文件>/pan115:magnet:…），
+    // 断点按宿主作品存读：作用域传宿主、起播位置也按宿主查，
+    // 否则存了读不回（旧病）。
+    final hostScope = resumeScopeId(widget.drama.source, widget.drama.id);
     await pushPlayer<void>(
       context,
       detail: detail,
       initialIndex: 0,
+      initialPosition: widget.store.resumeStartForScope(hostScope, 1),
+      resumeScopeId: hostScope,
       repository: widget.repository,
       store: widget.store,
       queue: widget.queue,
@@ -957,6 +1119,10 @@ class _DetailScreenState extends State<DetailScreen> {
       unawaited(_playPan115Line());
     } else if (episodes.isNotEmpty) {
       _play(resumeIndex, resume: true);
+    } else if (_localMagnets.isNotEmpty && !_pan115Submitted) {
+      // 磁力作品没有站方集数：海报点按直接走磁力线路
+      // （P2P 直连/115 离线，见 _playLocalMagnet）。
+      unawaited(_playLocalMagnet());
     } else if (_codeLinePhase == _CodeLinePhase.searching) {
       // 还在后台找线：第一条验活的最快线一到就自动接入
       // 开播（见 _attachCodeLines），点按只给一句状态。
@@ -1219,6 +1385,7 @@ class _DetailScreenState extends State<DetailScreen> {
       _codeLineSlowPending = 0;
       _preparedBackups.clear();
       _triedBackupSources.clear();
+      _reservedJumpUsed = false;
       _codeLineProbeMs.clear();
       _lastStartedEpisodeIndex = 0;
       _pageAvId = '';
@@ -1275,6 +1442,8 @@ class _DetailScreenState extends State<DetailScreen> {
       unawaited(_loadJavdbExtras(merged, generation));
       unawaited(_loadLocalLibraryEntry(merged, generation));
       unawaited(_startPan115(merged, generation));
+      unawaited(_loadLocalMagnets(merged, generation));
+      unawaited(_enrichOpenedWork(merged, generation));
       unawaited(_attachCodeLines(merged, generation));
       if (_isFolderDrama(merged)) {
         unawaited(_loadFolder(reset: true));
@@ -1335,6 +1504,8 @@ class _DetailScreenState extends State<DetailScreen> {
         unawaited(_loadJavdbExtras(widget.drama, generation));
         unawaited(_loadLocalLibraryEntry(widget.drama, generation));
         unawaited(_startPan115(widget.drama, generation));
+        unawaited(_loadLocalMagnets(widget.drama, generation));
+        unawaited(_enrichOpenedWork(widget.drama, generation));
         unawaited(_attachCodeLines(widget.drama, generation));
         return;
       }
@@ -1358,6 +1529,8 @@ class _DetailScreenState extends State<DetailScreen> {
       unawaited(_loadJavdbExtras(widget.drama, generation));
       unawaited(_loadLocalLibraryEntry(widget.drama, generation));
       unawaited(_startPan115(widget.drama, generation));
+      unawaited(_loadLocalMagnets(widget.drama, generation));
+      unawaited(_enrichOpenedWork(widget.drama, generation));
       unawaited(_attachCodeLines(widget.drama, generation));
     } finally {
       // 兜底：提前返回（画像切换、异常）也不能把 _loading 挂死——
@@ -1426,12 +1599,19 @@ class _DetailScreenState extends State<DetailScreen> {
       }
     }
     final saved = widget.store.watched(detail.drama.id);
-    final position =
-        resume &&
-            saved?.episode == detail.episodes[index].number &&
-            !saved!.finished
+    // 记忆播放：点哪一集就按哪一集的断点续——先查分集断点（新口径
+    // 的事实源），没有再回落旧的单条历史（存量数据）。已看完的集
+    // 断点已清、历史也判 finished，都回 0 从头播。
+    var position =
+        saved?.episode == detail.episodes[index].number && !saved!.finished
         ? saved.position
         : 0.0;
+    final resumePoint = widget.store.resumeStartFor(
+      source: detail.drama.source,
+      workId: detail.drama.id,
+      episodeNumber: detail.episodes[index].number,
+    );
+    if (resumePoint > 0) position = resumePoint;
     if (!mounted || _profileEpoch != widget.store.profileEpoch) {
       return;
     }
@@ -1450,6 +1630,7 @@ class _DetailScreenState extends State<DetailScreen> {
             : _isCacheAttachedDetail(rawDetail)
             ? _onPushedCacheLineExhausted
             : _codeLineAttachedDetail != null ||
+                  _reservedLineServable ||
                   (_preparedBackups.isNotEmpty && rawDetail.episodes.length == 1)
             ? (context) => unawaited(
                 _onAttachedLineExhausted(
@@ -1524,6 +1705,9 @@ class _DetailScreenState extends State<DetailScreen> {
       context,
       detail: detail,
       initialIndex: index,
+      // 跨站线路的 detail 是对方站的：断点按宿主作品存读（集号按
+      // 对方详情的集序对位），重开同一部时才查得回。
+      resumeScopeId: resumeScopeId(widget.drama.source, widget.drama.id),
       repository: widget.repository,
       store: widget.store,
       queue: widget.queue,
@@ -1648,6 +1832,7 @@ class _DetailScreenState extends State<DetailScreen> {
     if (avId == null || avId.isEmpty) return;
     _codeLineAttachStarted = true;
     _pageAvId = avId;
+    unawaited(_loadReservedLine(avId, generation));
     final hasLines = current.episodes.isNotEmpty;
     // 线路缓存（优先级第二）：命中就用——无线路作品直接
     // 摆出来开播；有库线路的作品把缓存当现成备选（按缓
@@ -1729,6 +1914,23 @@ class _DetailScreenState extends State<DetailScreen> {
       _absorbPreparedCandidates(collected, generation);
     }
     _maybeSettleCodeLinePhase(generation);
+  }
+
+  /// 读回本页作品的预约线路（2026-11-30 预约切线）：存储
+  /// 吞错，读不到当没预约；代际变了丢弃，不回写旧页。
+  Future<void> _loadReservedLine(String avId, int generation) async {
+    ReservedActressLine? reserved;
+    try {
+      reserved = await _lineReservation.reservationFor(avId);
+    } catch (_) {
+      reserved = null;
+    }
+    if (!mounted || generation != _generation) return;
+    if (reserved?.sourceId == _reservedLine?.sourceId) {
+      _reservedLine = reserved;
+      return;
+    }
+    setState(() => _reservedLine = reserved);
   }
 
   /// 备选按测速序排好（测过的按耗时升序、没测过的垫底，
@@ -2139,22 +2341,81 @@ class _DetailScreenState extends State<DetailScreen> {
       if (route == null || !route.isCurrent) return;
       Navigator.of(playerContext).pop();
       if (!mounted) return;
-    } else {
-      _closeEmbedded();
+      await _switchToNextCodeLine(currentIndex);
+      return;
     }
-    await _switchToNextCodeLine(currentIndex);
+    // 内嵌：先试切线，切中了才换播区；全灭什么都不做，
+    // 播放器原错误界面留着（本函数头口径）。旧实现先关
+    // 再切，全灭时播放器被无声关掉、错误界面跟着没了，
+    // 与口径矛盾（2026-11-30 定性修复）。
+    final beforeKey = _embeddedKey;
+    final switched = await _switchToNextCodeLine(currentIndex);
+    if (!switched || !mounted) return;
+    if (_embeddedIndex != null && _embeddedKey == beforeKey) {
+      // 切中了但目标恰与当前内嵌同位（备选顶上换了详情、
+      // 集位相同）：_play 的同位守卫没有重开播放器，关掉
+      // 按同位重开，确保播的是新线路而不是已死的那条。
+      final target = _embeddedIndex!;
+      _closeEmbedded();
+      await _play(target);
+    }
+  }
+
+  /// 预约线路此刻切得动吗：详情里有它的线路块、或备选列
+  /// 里有它——耗尽回调的挂载条件按它定（预约在但这轮不
+  /// 在池子里时不挂回调，播放器原错误界面照旧，不为切不
+  /// 动的预约先把播放器关掉）。
+  bool get _reservedLineServable {
+    final reservedSource = _reservedLine?.sourceId ?? '';
+    if (reservedSource.isEmpty) return false;
+    final detail = _detail;
+    if (detail != null) {
+      for (var i = 0; i < detail.episodes.length; i++) {
+        if (_episodeLineSource(detail, i) == reservedSource) return true;
+      }
+    }
+    return _preparedBackups.any(
+      (candidate) => candidate.detail.drama.source == reservedSource,
+    );
   }
 
   /// 按速度序切下一条：先切当前详情里的下一条线路块（追
   /// 加线路已按测速序排在主线路之后），没有再拿备选列里
   /// 没试过的最快一条顶上接入；都试完就收工（全灭）。
-  Future<void> _switchToNextCodeLine(int fromIndex) async {
-    if (!mounted) return;
+  /// 返回 true 表示已切到一条新线路，false 表示全灭没切
+  /// 动（调用方据此决定要不要动播放器，见耗尽回调口径）。
+  /// 例外是预约线路（2026-11-30 用户令）：用户给这部作
+  /// 品指定过备选时它排在速度序之前第一顺位——详情里有
+  /// 它的线路块就直跳块首集，备选列里有就顶上接入；预约
+  /// 没设、就是刚死的那条、已经试过、或这轮不在池子里，
+  /// 都落回现行顺序，预约自身判死后也顺延回现行顺序。
+  Future<bool> _switchToNextCodeLine(int fromIndex) async {
+    if (!mounted) return false;
     final now = _detail;
-    if (now == null || now.episodes.isEmpty) return;
+    if (now == null || now.episodes.isEmpty) return false;
     final index = fromIndex.clamp(0, now.episodes.length - 1);
     final failedSource = _episodeLineSource(now, index);
     _triedBackupSources.add(failedSource);
+    final reservedSource = _reservedLine?.sourceId ?? '';
+    if (reservedSource.isNotEmpty &&
+        reservedSource != failedSource &&
+        !_triedBackupSources.contains(reservedSource)) {
+      for (var i = 0; i < now.episodes.length; i++) {
+        if (_episodeLineSource(now, i) == reservedSource) {
+          _triedBackupSources.add(reservedSource);
+          _reservedJumpUsed = true;
+          await _play(i);
+          return true;
+        }
+      }
+      for (final candidate in _preparedBackups) {
+        if (candidate.detail.drama.source != reservedSource) continue;
+        _triedBackupSources.add(reservedSource);
+        _reservedJumpUsed = true;
+        _attachPreparedCandidate(candidate);
+        return true;
+      }
+    }
     var next = index + 1;
     while (next < now.episodes.length &&
         _episodeLineSource(now, next) == failedSource) {
@@ -2162,15 +2423,32 @@ class _DetailScreenState extends State<DetailScreen> {
     }
     if (next < now.episodes.length) {
       await _play(next);
-      return;
+      return true;
     }
     for (final candidate in _preparedBackups) {
       final sourceId = candidate.detail.drama.source;
       if (_triedBackupSources.contains(sourceId)) continue;
       _triedBackupSources.add(sourceId);
       _attachPreparedCandidate(candidate);
-      return;
+      return true;
     }
+    // 收尾回头扫：本轮发生过预约跳线时，被越过的线路块
+    // 还没试过——正序与备选列都空了才轮到它们，挨个试未
+    // 试过的块首集，全试完才算真全灭。没跳过线（无预约
+    // 或预约没命中）时走到这里前面的顺序已把能试的都试
+    // 过，此段不触发，行为与改前逐字一致。
+    if (_reservedJumpUsed) {
+      for (var i = 0; i < now.episodes.length; i++) {
+        final source = _episodeLineSource(now, i);
+        if (source.isEmpty || _triedBackupSources.contains(source)) {
+          continue;
+        }
+        _triedBackupSources.add(source);
+        await _play(i);
+        return true;
+      }
+    }
+    return false;
   }
 
   /// 一集所属的线路来源：追加线路带 codeLineSource 标记，
@@ -2546,6 +2824,7 @@ class _DetailScreenState extends State<DetailScreen> {
           : _codeLineFromCache
           ? _onEmbeddedCacheLineExhausted
           : _codeLineAttachedDetail != null ||
+                _reservedLineServable ||
                 (_preparedBackups.isNotEmpty &&
                     _detail != null &&
                     _detail!.episodes.length == 1)
@@ -2748,6 +3027,7 @@ class _DetailScreenState extends State<DetailScreen> {
                                   _javdbDetailPanelSection(drama),
                                   _javdbMagnetSection(),
                                   _pan115Section(),
+                                  _localMagnetSection(),
                                   _tmdbEpisodeSection(),
                                   _seriesSection(drama),
                                   _javdbActorMoviesSection(),
@@ -2801,6 +3081,7 @@ class _DetailScreenState extends State<DetailScreen> {
                                           _folderErrorBanner(episodes),
                                         _seriesSelector(drama),
                                         _lineSelector(),
+                                        _lineReservationRow(),
                                         // 2026-11-24 用户令：只有一集时不画选集区。
                                         if (episodes.length > 1)
                                           Expanded(
@@ -2963,6 +3244,9 @@ class _DetailScreenState extends State<DetailScreen> {
                                     child: _pan115Section(),
                                   ),
                                   SliverToBoxAdapter(
+                                    child: _localMagnetSection(),
+                                  ),
+                                  SliverToBoxAdapter(
                                     child: _descriptionSection(drama),
                                   ),
                                   SliverToBoxAdapter(child: _magnetSection()),
@@ -2982,6 +3266,9 @@ class _DetailScreenState extends State<DetailScreen> {
                                   child: _seriesSelector(drama),
                                 ),
                                 SliverToBoxAdapter(child: _lineSelector()),
+                                SliverToBoxAdapter(
+                                  child: _lineReservationRow(),
+                                ),
                                 SliverToBoxAdapter(
                                   child: _episodeSummary(
                                     episodes,
@@ -3081,6 +3368,9 @@ class _DetailScreenState extends State<DetailScreen> {
                                 ),
                                 SliverToBoxAdapter(
                                   child: _pan115Section(),
+                                ),
+                                SliverToBoxAdapter(
+                                  child: _localMagnetSection(),
                                 ),
                                 SliverToBoxAdapter(
                                   child: _descriptionSection(drama),
@@ -3504,6 +3794,182 @@ class _DetailScreenState extends State<DetailScreen> {
         ],
       ),
     );
+  }
+
+  /// 本地库磁力线路区（2026-11-29 磁力三腿接通）：作品自带
+  /// 磁力非空才出；115 已存文件/已提交离线时让位给 115 区
+  /// （同一件事不摆两行）。点播走 _playLocalMagnet。
+  Widget _localMagnetSection() {
+    if (_localMagnets.isEmpty || _pan115File != null || _pan115Submitted) {
+      return const SizedBox.shrink();
+    }
+    return Padding(
+      key: const ValueKey('actress-local-magnet-section'),
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('磁力', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 8),
+          ListTile(
+            key: const ValueKey('actress-local-magnet-play'),
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.play_circle_outline_rounded),
+            title: Text(
+              _magnetLineBusy && _magnetLineStatus.isNotEmpty
+                  ? _magnetLineStatus
+                  : '磁力 · 点按播放',
+            ),
+            subtitle: Text(
+              _p2pLineAvailable
+                  ? 'P2P 直连边下边播，播不了自动转 115 离线'
+                  : '点按自动走 115 离线：网盘有片直接播，没有自动下载',
+            ),
+            trailing: _magnetLineBusy
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : null,
+            onTap: _magnetLineBusy
+                ? null
+                : () => unawaited(_playLocalMagnet()),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 磁力线路点播：P2P 直连第一路（引擎装好且启用时），
+  /// 协调器内部播不了自动切 115 离线链；引擎不可用直接走
+  /// 115 离线链。结论处理与片库详情页 _handleMagnetOutcome
+  /// 同口径（见 _handleMagnetDriveOutcome）。
+  Future<void> _playLocalMagnet() async {
+    if (_magnetLineBusy || _localMagnets.isEmpty) return;
+    final avId = _magnetWorkAvId(widget.drama) ?? '';
+    final launcher = MagnetLineLauncher(
+      engineReady: magnetEngineReady,
+      clientProvider: productionMagnetClient,
+      gateway: widget.pan115Gateway,
+    );
+    _magnetLauncher = launcher;
+    setState(() {
+      _magnetLineBusy = true;
+      _magnetLineStatus = '正在准备磁力播放…';
+    });
+    try {
+      final outcome = await launcher.play(
+        code: avId,
+        magnetUrls: _localMagnets,
+        onStatus: (status) {
+          if (mounted) setState(() => _magnetLineStatus = status);
+        },
+      );
+      if (!mounted) return;
+      switch (outcome.kind) {
+        case MagnetLineOutcomeKind.p2p:
+          final drama = widget.drama;
+          // P2P 回环地址是会话级的，不走 _pushDirectDetail
+          // 的线路缓存记账（免得把失效的本机地址记成线路）。
+          await pushPlayer<void>(
+            context,
+            detail: DramaDetail(
+              Drama(
+                id: 'p2p:magnet:${avId.isEmpty ? drama.id : avId}',
+                source: 'p2p',
+                sourceId: '',
+                title: drama.title,
+                cover: drama.cover,
+                tags: drama.tags,
+              ),
+              [
+                Episode({
+                  'id': outcome.p2pUrl,
+                  'title': '正片',
+                  'direct': true,
+                  'headers': const <String, String>{},
+                }, 1),
+              ],
+            ),
+            initialIndex: 0,
+            // P2P 的 detail.id 是拼的（p2p:magnet:<番号>）：断点按
+            // 宿主作品存读，与 115 直达同一口径。
+            resumeScopeId: resumeScopeId(drama.source, drama.id),
+            repository: widget.repository,
+            store: widget.store,
+            queue: widget.queue,
+          );
+        case MagnetLineOutcomeKind.drive:
+          await _handleMagnetDriveOutcome(outcome.driveOutcome!);
+        case MagnetLineOutcomeKind.failed:
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(outcome.message)));
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _magnetLineBusy = false;
+          _magnetLineStatus = '';
+        });
+      }
+    }
+  }
+
+  /// 115 离线链结论处理（与片库详情页同口径）：有片直达
+  /// 播放器；未登录出本页登录提示行＋中文引导；已提交/下载
+  /// 中转入 115 区进度跟随；失败中文提示。
+  Future<void> _handleMagnetDriveOutcome(MagnetPlayOutcome outcome) async {
+    switch (outcome.kind) {
+      case MagnetPlayOutcomeKind.playable:
+        final drama = widget.drama;
+        await _pushDirectDetail(
+          DramaDetail(
+            Drama(
+              id: 'pan115:magnet:${drama.id}',
+              source: 'pan115',
+              sourceId: '',
+              title: drama.title,
+              cover: drama.cover,
+              tags: drama.tags,
+            ),
+            [
+              Episode({
+                'id': outcome.url,
+                'title': '正片',
+                'direct': true,
+                'headers': outcome.headers,
+              }, 1),
+            ],
+          ),
+        );
+      case MagnetPlayOutcomeKind.needsLogin:
+        setState(() => _pan115LoginHint = true);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('115 还没登入：先去底部「网盘」页登入 115，再回来点播'),
+            duration: Duration(seconds: 5),
+          ),
+        );
+      case MagnetPlayOutcomeKind.submitted:
+      case MagnetPlayOutcomeKind.downloading:
+        setState(() {
+          _pan115Submitted = true;
+          _pan115Percent = null;
+        });
+        final avId = _magnetWorkAvId(widget.drama);
+        if (avId != null && avId.isNotEmpty) {
+          _startPan115Polling(avId, _generation);
+        }
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(outcome.message)));
+      case MagnetPlayOutcomeKind.failed:
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(outcome.message)));
+    }
   }
 
   Future<void> _copyMagnet(String url) async {
@@ -3946,6 +4412,21 @@ class _DetailScreenState extends State<DetailScreen> {
         ),
       );
     }
+    // 本地库磁力在手时不许出「暂无可播线路/暂时没有可播
+    // 集数」死胡同（2026-11-29 用户实报）：指到下方磁力
+    // 线路行，海报点按也能直接播。
+    if (_error == null &&
+        _detail != null &&
+        _detail!.episodes.isEmpty &&
+        _localMagnets.isNotEmpty) {
+      return const Center(
+        key: ValueKey('magnet-line-hint'),
+        child: Padding(
+          padding: EdgeInsets.all(32),
+          child: Text('这部作品走磁力线路，点下方「磁力」行就能播'),
+        ),
+      );
+    }
     if (_error == null &&
         _detail != null &&
         _detail!.episodes.isEmpty &&
@@ -4055,6 +4536,154 @@ class _DetailScreenState extends State<DetailScreen> {
         ],
       ),
     );
+  }
+
+  /// 当前详情里的线路块（按每集的线路来源分组、块首集下
+  /// 标升序）：预约设置只认这些已经在详情里成块、可直接
+  /// 点播的线路——站内线路／本地库线路／已接入的追加线
+  /// 路；备选列与线路缓存不进设置名单（名单隐藏口径不
+  /// 破，见本批报告落点裁决）。
+  List<({String sourceId, String label, int firstIndex})> _detailLineBlocks(
+    DramaDetail detail,
+  ) {
+    final blocks = <({String sourceId, String label, int firstIndex})>[];
+    final seen = <String>{};
+    for (var i = 0; i < detail.episodes.length; i++) {
+      final sourceId = _episodeLineSource(detail, i);
+      if (!seen.add(sourceId)) continue;
+      blocks.add((
+        sourceId: sourceId,
+        label: _lineSourceLabel(sourceId),
+        firstIndex: i,
+      ));
+    }
+    return blocks;
+  }
+
+  /// 备选线路行（2026-11-30 用户令：预约切线）：给这部作
+  /// 品指定一条备选线路，播中主线路判死时第一顺位切它
+  /// （见 _switchToNextCodeLine）。只在非点卡链流程（与
+  /// _attachCodeLines 同一守卫）、能提出番号、且详情内线
+  /// 路块 ≥2 或已有预约时出现；其余页面逐字不变。
+  Widget _lineReservationRow() {
+    if (widget.nextLineOnExhausted != null || widget.onRetryProbe != null) {
+      return const SizedBox.shrink();
+    }
+    final detail = _detail;
+    if (detail == null || detail.episodes.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    final avId = _currentAvId();
+    if (avId == null || avId.isEmpty) return const SizedBox.shrink();
+    final blocks = _detailLineBlocks(detail);
+    final reserved = _reservedLine;
+    if (blocks.length < 2 && reserved == null) {
+      return const SizedBox.shrink();
+    }
+    final colors = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
+      child: Row(
+        children: [
+          Text(
+            '备选线路',
+            style: TextStyle(color: colors.onSurfaceVariant, fontSize: 13),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              reserved == null ? '未设置' : reserved.sourceLabel,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 13),
+            ),
+          ),
+          TextButton(
+            onPressed: () => unawaited(_showLineReservationPicker(blocks)),
+            child: Text(reserved == null ? '设置' : '更换'),
+          ),
+          if (reserved != null)
+            TextButton(
+              onPressed: () => unawaited(_clearLineReservation()),
+              child: const Text('清除'),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// 预约设置弹层：只列当前详情里成块的线路（见
+  /// _detailLineBlocks），点一条即存为这部作品的预约；
+  /// 已有预约时多一条「取消备选」。
+  Future<void> _showLineReservationPicker(
+    List<({String sourceId, String label, int firstIndex})> blocks,
+  ) async {
+    final reserved = _reservedLine;
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      builder: (sheetContext) {
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Padding(
+                padding: EdgeInsets.fromLTRB(20, 16, 20, 4),
+                child: Text(
+                  '设为备选线路',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                ),
+              ),
+              const Padding(
+                padding: EdgeInsets.fromLTRB(20, 0, 20, 8),
+                child: Text(
+                  '正在播的线路坏掉时，先切你指定的这条；不设就按测速顺序自动换。',
+                  style: TextStyle(fontSize: 12),
+                ),
+              ),
+              for (final block in blocks)
+                ListTile(
+                  title: Text(block.label),
+                  trailing: reserved?.sourceId == block.sourceId
+                      ? const Icon(Icons.check)
+                      : null,
+                  onTap: () => Navigator.of(sheetContext).pop(block.sourceId),
+                ),
+              if (reserved != null)
+                ListTile(
+                  title: const Text('取消备选'),
+                  onTap: () => Navigator.of(sheetContext).pop(''),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+    if (picked == null || !mounted) return;
+    final avId = _currentAvId();
+    if (avId == null || avId.isEmpty) return;
+    if (picked.isEmpty) {
+      await _lineReservation.clear(avId);
+      if (mounted) setState(() => _reservedLine = null);
+      return;
+    }
+    final block = blocks.where((row) => row.sourceId == picked).firstOrNull;
+    if (block == null) return;
+    await _lineReservation.reserve(
+      avId,
+      sourceId: block.sourceId,
+      sourceLabel: block.label,
+    );
+    // 回读为准：写不进就当没设上，界面不假装成功。
+    final saved = await _lineReservation.reservationFor(avId);
+    if (mounted) setState(() => _reservedLine = saved);
+  }
+
+  Future<void> _clearLineReservation() async {
+    final avId = _currentAvId();
+    if (avId == null || avId.isEmpty) return;
+    await _lineReservation.clear(avId);
+    if (mounted) setState(() => _reservedLine = null);
   }
 
   void _locateEpisode(int index) {

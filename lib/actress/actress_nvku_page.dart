@@ -15,6 +15,7 @@ import 'actress_db_manage_page.dart';
 import 'actress_working_db.dart';
 import 'actress_film_library.dart';
 import 'actress_list_page.dart';
+import 'actress_magnet_enrich.dart';
 import 'actress_models.dart';
 import 'actress_nvku_cache.dart';
 import 'actress_ranking_page.dart';
@@ -258,6 +259,9 @@ class _ActressNvkuPageState extends State<ActressNvkuPage> {
   void initState() {
     super.initState();
     _scroll.addListener(_onScroll);
+    // 磁力补全回来后重建列表，卡片原地带上封面/标题（见
+    // _workCard 的补全覆盖层）。
+    MagnetEnrichService.instance.addListener(_onMagnetEnrich);
     _filmService = widget.filmService;
     _ownsFilmService = _filmService == null;
     if (_filmService == null) {
@@ -270,6 +274,7 @@ class _ActressNvkuPageState extends State<ActressNvkuPage> {
 
   @override
   void dispose() {
+    MagnetEnrichService.instance.removeListener(_onMagnetEnrich);
     _scroll.dispose();
     _search.dispose();
     final service = _filmService;
@@ -1030,6 +1035,8 @@ class _ActressNvkuPageState extends State<ActressNvkuPage> {
           reloadDatabase: () async {
             await db.reloadIfChanged();
           },
+          repository: widget.repository,
+          store: widget.store,
         ),
       ),
     );
@@ -1629,18 +1636,47 @@ class _ActressNvkuPageState extends State<ActressNvkuPage> {
     );
   }
 
+  /// 磁力补全有新结果：整页轻重建一次，出卡时从缓存带上
+  /// 封面/标题（队列并发只有 2，完成是稀疏事件，不怕频繁）。
+  void _onMagnetEnrich() {
+    if (mounted) setState(() {});
+  }
+
   /// 作品卡（2026-11-26 照 AvPlay 列表项摆法）：竖版封面 +
   /// 标题一行 + 番号酒红（本地库兜底来的带绿字「有资源」、
   /// 分类带字幕的带橙字「字幕」）+ 日期灰字。列表卡照截图
   /// 不放中央播放键（详情页海报播放键不动）；收藏星保留在
   /// 封面右上角（原有功能）。点卡行为不变（走 _play）。
   Widget _workCard(Drama drama) {
-    final code = drama.tags.isNotEmpty ? drama.tags.first : '';
+    var code = drama.tags.isNotEmpty ? drama.tags.first : '';
+    var cover = drama.cover;
+    var title = drama.title;
+    if (isWhosLocalDrama(drama)) {
+      // 磁力作品显示清洗（2026-11-29 用户令）：番号栏位是
+      // 磁力哈希串时改显标题里提出来的真番号。补全缓存只
+      // 读不触发（21:05 按需口径：获取只在用户打开这部作
+      // 品时发生，列表滚动零站点请求）；此前在详情页修好
+      // 的封面/正名在这里直接带上显示。
+      final vodId = whosLocalWorkIdOf(drama);
+      code = magnetCardDisplayCode(rawCode: code, title: title, id: vodId);
+      if (cover.isEmpty) {
+        final cached = MagnetEnrichService.instance.peekWork(
+          vodId: vodId,
+          title: title,
+          rawCode: drama.tags.isNotEmpty ? drama.tags.first : '',
+        );
+        if (cached != null && cached.hasCover) {
+          cover = cached.cover;
+          if (cached.title.isNotEmpty) title = cached.title;
+          if (cached.codeDisplay.isNotEmpty) code = cached.codeDisplay;
+        }
+      }
+    }
     final fav = _isFavorite(drama.id);
     return AvWorkCard(
       key: ValueKey('nvku-work-${drama.id}'),
-      cover: drama.cover,
-      title: drama.title,
+      cover: cover,
+      title: title,
       code: code,
       date: drama.onlineDate,
       hasResource: isWhosLocalDrama(drama),

@@ -22,8 +22,11 @@ import 'cloud_drive/cloud_cover_scrape.dart';
 import 'cloud_drive/cloud_drive_engine.dart' show cloudDriveAllCategory;
 import 'cloud_drive/cloud_filename.dart';
 import 'cloud_scrape/scrape_archive.dart';
+import 'cloud_scrape/drive_media_wall.dart';
 import 'cloud_scrape/scrape_auto_runner.dart';
 import 'cloud_scrape/scrape_models.dart';
+import 'cloud_scrape/scrape_ad_disposal.dart';
+import 'cloud_scrape/scrape_progress_bar.dart';
 import 'cloud_scrape/scrape_service.dart';
 import 'cloud_scrape/scrape_settings.dart';
 import 'cloud_scrape/scrape_settings_page.dart';
@@ -31,6 +34,7 @@ import 'cloud_scrape/scrape_store.dart';
 import 'core_bridge.dart';
 import 'local_store.dart';
 import 'models.dart';
+import 'resume_playback.dart';
 import 'tmdb/tmdb_config.dart';
 import 'tmdb/tmdb_metadata.dart';
 import 'tmdb/tmdb_service.dart';
@@ -47,6 +51,10 @@ typedef MultimediaMetadataFetcher =
 /// 番号封面取数函数（测试注入假取数；为空时用
 /// [PanCoverScrapeService] 真链：本地女优库 → JavDB）。
 typedef PanCoverFetcher = Future<String> Function(String code);
+
+/// 网盘视图模式：auto＝有刮成记录默认上海报墙、没有回文件夹
+/// 视图；wall/folder＝用户用切换钮钉住的模式。
+enum _DriveViewMode { auto, wall, folder }
 
 /// 刮削归档的真实移动执行器：转手 AppRepository（网盘引擎在
 /// 那边）。只认云盘条目——itemKey 就是卡片 id（<网盘>:<文件
@@ -78,6 +86,7 @@ class MultimediaScreen extends StatefulWidget {
     this.onOpenCloudLogin,
     this.metadataFetcher,
     this.coverFetcher,
+    this.scrapeStoreLoader,
   });
 
   final AppRepository repository;
@@ -91,6 +100,10 @@ class MultimediaScreen extends StatefulWidget {
   final VoidCallback? onOpenCloudLogin;
   final MultimediaMetadataFetcher? metadataFetcher;
   final PanCoverFetcher? coverFetcher;
+
+  /// 刮削记录库取数（测试注入内存库；为空时用后台自动队列的
+  /// 共享库——屏与队列必须同一份，另开实例会同写一文件互覆）。
+  final Future<ScrapeStore> Function()? scrapeStoreLoader;
 
   @override
   State<MultimediaScreen> createState() => _MultimediaScreenState();
@@ -136,9 +149,30 @@ class _MultimediaScreenState extends State<MultimediaScreen> {
 
   /// 后台自动队列的新纪录订阅：队列在屏外刮成的也逐行补上。
   StreamSubscription<ScrapeRecord>? _runnerSub;
+  StreamSubscription<void>? _adSub;
+
+  /// 虚拟集中的广告条目 id（正常目录隐藏、只在「广告·未
+  /// 识别」集合里显示；真移走的条目盘里已不在原处、不靠它）。
+  var _adVirtualKeys = <String>{};
   final _scrapeCats = <String, String>{};
   final _scrapeMeta = <String, ScrapedMeta>{};
   var _scrapeFilter = '';
+
+  /// 刮削记录全量（条目 id → 记录）：海报墙的数据源。进屏时从
+  /// 共享库整表读入，之后靠后台队列订阅与本屏刮削逐条更新。
+  final _recordsByKey = <String, ScrapeRecord>{};
+
+  /// 视图模式（海报墙/文件夹）：默认 auto——有刮成记录上海报
+  /// 墙、没有回文件夹视图；切换钮钉住后按钉住的走。
+  var _viewMode = _DriveViewMode.auto;
+
+  /// 统一断点层快照（继续观看段数据源）：进屏与每次目录加载
+  /// 后刷新；只读，不在本屏落点。
+  var _resumePoints = const <ResumePointSnapshot>[];
+
+  void _refreshResumePoints() {
+    _resumePoints = widget.store.resumePointsSnapshot();
+  }
 
   /// 文件夹列表内存缓存（视图键 → 目录页）：进过的文件夹返回
   /// 再进直接出画、不重拉网络；数据新鲜度照现行口径——只有
@@ -179,6 +213,7 @@ class _MultimediaScreenState extends State<MultimediaScreen> {
   @override
   void initState() {
     super.initState();
+    _refreshResumePoints();
     unawaited(_loadTmdbConfig());
     unawaited(_initScrape());
     if (widget.driveSites.isNotEmpty) {
@@ -189,9 +224,26 @@ class _MultimediaScreenState extends State<MultimediaScreen> {
   /// 刮削服务装配：读预置/用户设置档、与后台自动队列共用同
   /// 一份落盘库（两份实例同写一个文件会互相覆盖），把已有
   /// 记录的分类先填上（筛选行不必等新刮）。
+  /// 重读广告虚拟集中集合（账本读不到时保持现状，宁可露
+  /// 出不误藏）。
+  Future<void> _reloadAdVirtualKeys() async {
+    try {
+      final keys = await CloudScrapeAutoRunner.instance.virtualAdKeys();
+      if (!mounted) return;
+      if (keys.length != _adVirtualKeys.length ||
+          !keys.containsAll(_adVirtualKeys)) {
+        setState(() => _adVirtualKeys = keys);
+      }
+    } catch (_) {
+      // 账本异常不挡浏览。
+    }
+  }
+
   Future<void> _initScrape() async {
     try {
-      final store = await CloudScrapeAutoRunner.instance.sharedStore();
+      final store = widget.scrapeStoreLoader != null
+          ? await widget.scrapeStoreLoader!()
+          : await CloudScrapeAutoRunner.instance.sharedStore();
       final settings = await ScrapeSettingsStore.load();
       final service = CloudScrapeService(
         settings: settings,
@@ -203,15 +255,24 @@ class _MultimediaScreenState extends State<MultimediaScreen> {
       // 后台自动队列刮成的记录也逐行补上（离开屏又回来时，
       // 队列在屏外跑完的结果靠这条订阅＋共享库双保险）。
       _runnerSub ??= CloudScrapeAutoRunner.instance.records.listen((record) {
-        if (!mounted || _items.isEmpty) return;
+        if (!mounted) return;
+        // 海报墙数据源逐条跟新（不在当前页的记录也要收）。
+        setState(() => _recordsByKey[record.key] = record);
+        if (_items.isEmpty) return;
         _applyScrapeRecord(record, {
           for (final d in _items) d.id: d,
         }, _generation);
       });
+      // 广告处置账变化（新虚拟集中条目）→ 重读虚拟集合刷呈现。
+      _adSub ??= CloudScrapeAutoRunner.instance.adChanges.listen((_) {
+        unawaited(_reloadAdVirtualKeys());
+      });
+      unawaited(_reloadAdVirtualKeys());
       if (!mounted) return;
       setState(() {
         _scrapeService = service;
         _scrapeSettings = service.settings;
+        _recordsByKey.addAll(records);
         for (final record in records.values) {
           if (record.category.isNotEmpty) {
             _scrapeCats[record.key] = record.category;
@@ -285,6 +346,7 @@ class _MultimediaScreenState extends State<MultimediaScreen> {
   void dispose() {
     _generation++;
     _runnerSub?.cancel();
+    _adSub?.cancel();
     _searchController.dispose();
     super.dispose();
   }
@@ -316,6 +378,7 @@ class _MultimediaScreenState extends State<MultimediaScreen> {
     bool forceRefresh = false,
     bool clearFirst = false,
   }) async {
+    _refreshResumePoints();
     final query = _searchController.text.trim();
     final key = _pageKey(query);
     if (!forceRefresh) {
@@ -617,6 +680,7 @@ class _MultimediaScreenState extends State<MultimediaScreen> {
             key: drama.id,
             fileName: drama.title,
             providerId: providerIdOf(drama.sourceId),
+            isFolder: drama.isFolder,
           ),
     ];
     if (refs.isEmpty) return;
@@ -649,6 +713,8 @@ class _MultimediaScreenState extends State<MultimediaScreen> {
   ) {
     if (!mounted || generation != _generation) return;
     final drama = byId[record.key];
+    // 记录先入全量表（海报墙数据源），当前页没有这张卡也收。
+    setState(() => _recordsByKey[record.key] = record);
     if (drama == null) return;
     setState(() {
       if (record.category.isNotEmpty) {
@@ -794,6 +860,10 @@ class _MultimediaScreenState extends State<MultimediaScreen> {
 
   void _onSelectDrive(String sourceId) {
     if (_selectedSource == sourceId) return;
+    // 顶部进度条跟着切到这家的进度（空＝全部网盘看汇总）。
+    CloudScrapeAutoRunner.instance.setFocusProvider(
+      providerIdOf(sourceId),
+    );
     setState(() {
       _selectedSource = sourceId;
       _drillStack.clear();
@@ -822,17 +892,71 @@ class _MultimediaScreenState extends State<MultimediaScreen> {
     return parts.join(' · ');
   }
 
+  /// 当前筛选（选中网盘）下的墙面条目。
+  List<WallEntry> _wallEntries() {
+    final providers = {
+      for (final site in widget.driveSites) providerIdOf(site.id),
+    }..remove('');
+    return buildWallEntries(
+      _recordsByKey.values,
+      providers: providers,
+      hiddenKeys: _adVirtualKeys,
+      onlyProvider: _selectedSource.isEmpty
+          ? ''
+          : providerIdOf(_selectedSource),
+    );
+  }
+
+  /// 是否正显示海报墙：下钻中/搜索中有结果列表要看，一律回
+  /// 文件夹视图；auto 模式下有墙面条目才上墙。
+  bool _showingWall(List<WallEntry> entries) {
+    if (_drillStack.isNotEmpty) return false;
+    if (_searchController.text.trim().isNotEmpty) return false;
+    return switch (_viewMode) {
+      _DriveViewMode.wall => true,
+      _DriveViewMode.folder => false,
+      _DriveViewMode.auto => entries.isNotEmpty,
+    };
+  }
+
+  void _toggleViewMode(bool showingWall) {
+    setState(() {
+      _viewMode = showingWall
+          ? _DriveViewMode.folder
+          : _DriveViewMode.wall;
+      if (!showingWall) _searchController.clear();
+    });
+    // 切回文件夹视图时若列表还没数，补一趟加载（墙面模式下
+    // 首屏加载可能已被搜索清空等情形）。
+    if (showingWall && _items.isEmpty && !_loading) {
+      unawaited(_load());
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     if (widget.driveSites.isEmpty) {
       return _loggedOutView();
     }
+    final wallEntries = _wallEntries();
+    final showingWall = _showingWall(wallEntries);
     return Column(
       key: const ValueKey('multimedia-screen'),
       children: [
+        // 顶部细进度条：后台刮削（含翻页发现）在跑时才出现，
+        // 跑完自动收起；数据源是自动队列的真计数快照。
+        ScrapeProgressBar(
+          runner: CloudScrapeAutoRunner.instance,
+          displayNames: {
+            for (final site in widget.driveSites)
+              providerIdOf(site.id): site.name,
+          },
+        ),
         _driveRow(),
-        _searchRow(),
-        if (_scrapeCats.isNotEmpty) _scrapeCategoryRow(),
+        _searchRow(showingWall),
+        if (!showingWall &&
+            (_scrapeCats.isNotEmpty || _adVirtualKeys.isNotEmpty))
+          _scrapeCategoryRow(),
         if (_drillStack.isNotEmpty) _breadcrumbRow(),
         // 列表还在时（如刷新失败）也要把失败说清楚，不假死无声。
         if (_error.isNotEmpty && _items.isNotEmpty)
@@ -861,9 +985,151 @@ class _MultimediaScreenState extends State<MultimediaScreen> {
               ),
             ),
           ),
-        Expanded(child: _body()),
+        Expanded(child: showingWall ? _wallBody(wallEntries) : _body()),
       ],
     );
+  }
+
+  /// 海报墙主体：有条目出墙；钉住墙面模式但没条目时出空态
+  /// （引导去文件夹视图），不拿假数据充数。
+  Widget _wallBody(List<WallEntry> entries) {
+    if (entries.isEmpty) {
+      // 空态分明：选中了某家网盘而这家没刮成内容，是「这个库
+      // 为空」；没选时是全墙无记录。文案各自说清，不留白屏。
+      final selectedName = _selectedSource.isEmpty
+          ? ''
+          : widget.driveSites
+                    .where((site) => site.id == _selectedSource)
+                    .firstOrNull
+                    ?.name ??
+                '';
+      return Center(
+        key: const ValueKey('multimedia-wall-empty'),
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.photo_library_outlined, size: 48),
+              const SizedBox(height: 12),
+              Text(
+                selectedName.isNotEmpty
+                    ? '$selectedName 还没有刮削好的内容'
+                    : '还没有刮削好的内容',
+                style: const TextStyle(fontSize: 16),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                selectedName.isNotEmpty
+                    ? '这个网盘的文件刮削完成后会自动排进海报墙；'
+                          '现在可以先去文件夹视图看原文件'
+                    : '网盘文件刮削完成后会自动排进这面海报墙；'
+                          '没刮到的文件在文件夹视图里原样都在',
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 16),
+              FilledButton(
+                key: const ValueKey('multimedia-wall-to-folders'),
+                onPressed: () => _toggleViewMode(true),
+                child: const Text('去文件夹视图'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    final providers = {
+      for (final site in widget.driveSites) providerIdOf(site.id),
+    }..remove('');
+    return DriveMediaWall(
+      entries: entries,
+      continueEntries: buildContinueEntries(entries, _resumePoints),
+      driveNames: {
+        for (final site in widget.driveSites)
+          providerIdOf(site.id): site.name,
+      },
+      driveOrder: [
+        for (final site in widget.driveSites) providerIdOf(site.id),
+      ],
+      repository: widget.repository,
+      onOpenEntry: (entry) => unawaited(_openWallRecord(entry.record)),
+      onOpenList: _openWallList,
+      adCount: countWallAds(
+        _adVirtualKeys,
+        providers: providers,
+        onlyProvider: _selectedSource.isEmpty
+            ? ''
+            : providerIdOf(_selectedSource),
+      ),
+      onOpenAds: _openWallAds,
+    );
+  }
+
+  /// 点墙面海报：与文件夹点卡完全同一条分发——当前页有这张
+  /// 卡就直接走 [_onTapDrama]；冷开（进程重启后引擎文件缓存
+  /// 是空的、直接拼卡会落「文件信息已过期」）先拉该网盘聚合
+  /// 目录回填缓存、在聚合卡里找同一张卡再分发；找不到（文件
+  /// 已移走/改名/重组）切到该网盘的文件夹视图看现状。
+  Future<void> _openWallRecord(ScrapeRecord record) async {
+    for (final drama in _items) {
+      if (drama.id == record.key) {
+        _onTapDrama(drama);
+        return;
+      }
+    }
+    final provider = WallEntry(record).providerId;
+    final source = 'cloud:$provider';
+    if (provider.isNotEmpty &&
+        widget.driveSites.any((site) => site.id == source)) {
+      try {
+        final page = await widget.repository.catalog(
+          source,
+          category: cloudDriveAllCategory,
+          query: '',
+        );
+        for (final drama in page.items) {
+          if (drama.id == record.key) {
+            if (mounted) _onTapDrama(drama);
+            return;
+          }
+        }
+      } catch (_) {
+        // 聚合拉取失败：落到文件夹视图，用户能看现状重试。
+      }
+    }
+    if (!mounted) return;
+    setState(() => _viewMode = _DriveViewMode.folder);
+    if (provider.isNotEmpty && _selectedSource != source) {
+      _onSelectDrive(source);
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('这条内容的位置变了，已切到文件夹视图')),
+    );
+  }
+
+  /// 点分组卡/库标题：整页海报流（该组全部条目），点卡回同
+  /// 一条分发。
+  void _openWallList(String title, List<WallEntry> entries) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => DriveMediaGroupPage(
+          title: title,
+          entries: entries,
+          repository: widget.repository,
+          onOpenEntry: (entry) =>
+              unawaited(_openWallRecord(entry.record)),
+        ),
+      ),
+    );
+  }
+
+  /// 点墙面广告入口：切文件夹视图并选中「广告·未识别」集合
+  /// 筛选——与文件夹视图里点该筛选 chip 是同一个集合呈现。
+  void _openWallAds() {
+    setState(() {
+      _viewMode = _DriveViewMode.folder;
+      _scrapeFilter = adCollectionName;
+    });
   }
 
   Widget _loggedOutView() {
@@ -923,7 +1189,7 @@ class _MultimediaScreenState extends State<MultimediaScreen> {
     );
   }
 
-  Widget _searchRow() {
+  Widget _searchRow(bool showingWall) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
       child: Row(
@@ -939,10 +1205,22 @@ class _MultimediaScreenState extends State<MultimediaScreen> {
                 isDense: true,
               ),
               textInputAction: TextInputAction.search,
-              onSubmitted: (_) => _load(),
+              onSubmitted: (_) {
+                // 搜索结果走文件夹视图列表（现行网盘搜索）。
+                setState(() => _viewMode = _DriveViewMode.folder);
+                _load();
+              },
             ),
           ),
           const SizedBox(width: 8),
+          IconButton(
+            key: const ValueKey('multimedia-view-toggle'),
+            icon: Icon(
+              showingWall ? Icons.folder_open_outlined : Icons.grid_view,
+            ),
+            tooltip: showingWall ? '文件夹视图' : '海报墙视图',
+            onPressed: () => _toggleViewMode(showingWall),
+          ),
           IconButton(
             key: const ValueKey('multimedia-refresh'),
             icon: const Icon(Icons.refresh),
@@ -978,7 +1256,9 @@ class _MultimediaScreenState extends State<MultimediaScreen> {
       for (final name in archiveCategoryNames)
         if (present.contains(name)) name,
     ];
-    if (ordered.isEmpty) return const SizedBox.shrink();
+    // 虚拟集中的广告：当前页有这类条目时多一个集合入口。
+    final hasVirtual = _items.any((d) => _adVirtualKeys.contains(d.id));
+    if (ordered.isEmpty && !hasVirtual) return const SizedBox.shrink();
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
@@ -997,6 +1277,16 @@ class _MultimediaScreenState extends State<MultimediaScreen> {
               label: Text(name),
               selected: _scrapeFilter == name,
               onSelected: (_) => setState(() => _scrapeFilter = name),
+            ),
+            const SizedBox(width: 8),
+          ],
+          if (hasVirtual) ...[
+            ChoiceChip(
+              key: const ValueKey('multimedia-scrape-filter-ad'),
+              label: const Text(adCollectionName),
+              selected: _scrapeFilter == adCollectionName,
+              onSelected: (_) =>
+                  setState(() => _scrapeFilter = adCollectionName),
             ),
             const SizedBox(width: 8),
           ],
@@ -1051,9 +1341,16 @@ class _MultimediaScreenState extends State<MultimediaScreen> {
     if (_items.isEmpty) {
       return const Center(child: Text('这里空空如也'));
     }
-    final visible = _scrapeFilter.isEmpty
-        ? _items
-        : _items.where((d) => _scrapeCats[d.id] == _scrapeFilter).toList();
+    // 虚拟集中的广告：正常视图（含「全部」）不露出，只在
+    // 「广告·未识别」集合里看得到；真移走的已不在原目录。
+    final List<Drama> visible;
+    if (_scrapeFilter == adCollectionName) {
+      visible = _items.where((d) => _adVirtualKeys.contains(d.id)).toList();
+    } else if (_scrapeFilter.isEmpty) {
+      visible = _items.where((d) => !_adVirtualKeys.contains(d.id)).toList();
+    } else {
+      visible = _items.where((d) => _scrapeCats[d.id] == _scrapeFilter).toList();
+    }
     if (visible.isEmpty) {
       return const Center(child: Text('该分类下暂无条目'));
     }

@@ -1,13 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:path/path.dart' as path;
 import 'package:sqflite/sqflite.dart';
 
 import 'actress_db_kind.dart';
 import 'actress_generic_db.dart';
 import 'actress_models.dart';
-import 'actress_mytv_bind.dart';
 import 'actress_working_db.dart';
 
 /// 还没有导入数据库：女优库只读 .sql 导入落成的内部工作库
@@ -367,28 +365,12 @@ abstract class ActressDatabase {
   /// 时标题/封面只在新值非空时才换）。
   Future<void> upsertVideoEntries(List<VideoLibraryEntry> entries);
 
-  /// 开库回退提示（2026-11-20 用户令“全部使用数据库兜底”）：
-  /// MYTV 库损坏/打不开时自动回退到 app 内置 actress.db，
-  /// 本字段记下回退原因（供列表页绑定行显示）；正常打开时为 null。
-  String? get openFallbackNote;
-
-  /// 本地 .db 兜底候选（2026-11-29 用户令）：MYTV/db 目录
-  /// 里结构过关、可直读的 .db 路径；没有回 null。名单侧的
-  /// 兜底绑定在开库里自动完成（见 SqfliteActressDatabase.
-  /// _openNow），本方法供影视库等其它读路问同一份挑选结果，
-  /// 保证两边读的是同一个库、不混排。
-  Future<String?> localFallbackDbPath() async => null;
-
-  /// 当前打开的是不是本地兜底库（工作库不可用时直读的
-  /// MYTV/db 候选，只读）：导入成功、工作库接管后转假。
-  bool get usingLocalFallback => false;
-
-  /// 本地兜底被权限挡住时的中文引导（2026-11-29 对齐凡人）：
-  /// 没导入、工作库不存在，且 MYTV/db 因缺「所有文件访问
-  /// 权限」读不到时非空；真没有 .db、或兜底已经挂上时为
-  /// null。界面（名单页提示条、数据库管理页）据此出引导，
-  /// 不许在这种状态下只报一句「还没有导入数据库」无声无兜底。
-  String? get openFallbackBlockedNote => null;
+  /// （2026-11-29 晚用户定版：女优库只认导入版的数据库——
+  /// 没导入就是没导入，不再把 MYTV/db 里的外置 .db 绑成女优
+  /// 库直读。此前在此处的 openFallbackNote / localFallbackDbPath /
+  /// usingLocalFallback / openFallbackBlockedNote 四件兜底接口
+  /// 随兜底链一并摘除；外置 .db 改走数据库管理页的「挂载库」
+  /// 简易模式（见 mounted_library.dart），与女优库严格分开。）
 
   /// 当前库的主分类清单（名字 + 作品数，作品数倒序）：分
   /// 类行动态生成用（2026-11-29 用户令：分类按当前实际加
@@ -891,12 +873,6 @@ class SqfliteActressDatabase implements ActressDatabase {
 
   static final SqfliteActressDatabase instance = SqfliteActressDatabase._();
 
-  /// MYTV 绑定取法（默认走全局单例；单测可换成注入的绑定，
-  /// 与导入控制器 opener 字段同一口径）。只供兜底扫描
-  /// [localFallbackDbPath] 用。
-  ActressMytvBind Function() mytvBindProvider =
-      () => ActressMytvBind.instance;
-
   Database? _db;
 
   /// 视频库模式（2026-11-25 用户令：只留 .sql 导入）：
@@ -939,20 +915,17 @@ class SqfliteActressDatabase implements ActressDatabase {
   }
 
   Future<Database> _openNow() async {
-    // 开库先认应用私有目录的内部工作库（.sql 导入落成的库）。
-    // MYTV/db 本地兜底（2026-11-29 用户令）只在「没导入」时
-    // 才落：工作库文件不存在（或空文件）才去挑外置候选；工
-    // 作库文件在但打不开/结构不对/损坏时如实抛错，绝不一声
-    // 不响换成外置另一份库——用户导入的库坏了就该知道是坏
-    // 了（提示重导），换上一份旧库只会让人对着错数据发懵。
-    // 兜底本身只读打开（_openDbAt 本就只读）、不回写；.sql
-    // 导入成功后工作库接管、兜底退场，两库不混排。兜底也没
-    // 有时抛“还没有导入数据库”，界面显示空态提示，不建新
-    // 库、不悄悄造数据。
+    // 开库只认应用私有目录的内部工作库（导入落成的库）。
+    // 2026-11-29 晚用户定版：女优库只认导入版的数据库——
+    // 没导入就是没导入。此前「没导入才落 MYTV/db 外置 .db
+    // 兜底直读」的整条路就此摘除：工作库文件不存在（或空
+    // 文件）直接抛“还没有导入数据库”，界面显示空态＋导入
+    // 引导，不建新库、不悄悄造数据、更不拿外置另一份库冒
+    // 充女优库。外置 .db 改走数据库管理页的「挂载库」简易
+    // 模式（mounted_library.dart），与女优库严格分开。
+    // 工作库文件在但打不开/结构不对/损坏时如实抛错（提示
+    // 重导），口径不变。
     final filePath = await actressWorkingDbPath();
-    _openFallbackNote = null;
-    _usingFallback = false;
-    _fallbackBlockedByPermission = false;
     final workingFile = File(filePath);
     var hasWorkingFile = false;
     try {
@@ -962,40 +935,15 @@ class SqfliteActressDatabase implements ActressDatabase {
       hasWorkingFile = false;
     }
     if (hasWorkingFile) {
-      // 文件在：开得开就用它，开不开如实抛错（不落兜底）。
+      // 文件在：开得开就用它，开不开如实抛错。
       final db = await _openDbAt(filePath);
       _openedPath = filePath;
       _openedSignature = _signatureOf(workingFile);
       return db;
     }
-    final fallbackPath = await localFallbackDbPath();
-    if (fallbackPath != null) {
-      try {
-        final db = await _openDbAt(fallbackPath);
-        _openedPath = fallbackPath;
-        _openedSignature = _signatureOf(File(fallbackPath));
-        _usingFallback = true;
-        _openFallbackNote =
-            '本地数据库兜底：${path.basename(fallbackPath)}（只读）';
-        return db;
-      } catch (_) {
-        // 兜底也打不开：落到下面的没导入报错，不掩盖。
-      }
-    }
     throw const ActressNoExternalDbException(
       '还没有导入数据库：请在设置里导入 .sql 数据库',
     );
-  }
-
-  @override
-  String? get openFallbackNote => _openFallbackNote;
-
-  @override
-  String? get openFallbackBlockedNote {
-    if (!_fallbackBlockedByPermission || _usingFallback) return null;
-    return 'MYTV/db 里的 .db 数据库要先给「所有文件访问权限」才能读到：'
-        '点「去授权」在系统设置里给火蚁TV开启，回来点「重新检测」'
-        '就能直接用，不用再导入';
   }
 
   /// 读加速安全 PRAGMA（2026-11-25 读库提速第二阶段）：只改本连接
@@ -1340,124 +1288,6 @@ class SqfliteActressDatabase implements ActressDatabase {
   String? _openedPath;
   ({int length, int modifiedMs, int walLength})? _openedSignature;
 
-  /// 开库提示（见 openFallbackNote）：2026-11-22 起不再回退任何
-  /// 内置库；2026-11-29 起记本地 .db 兜底的落点（没导入——无
-  /// 工作库文件——时直读 MYTV/db 候选库，见 _openNow），正常
-  /// 打开时为 null。
-  String? _openFallbackNote;
-
-  /// 当前打开的是不是本地兜底库（见 usingLocalFallback）。
-  var _usingFallback = false;
-
-  /// 最近一次兜底扫描是不是被「所有文件访问权限」挡住的
-  /// （见 openFallbackBlockedNote）：扫描探不到/列不出 MYTV/db
-  /// 且绑定口径是缺权限时置真；扫到候选、或与权限无关时为假。
-  var _fallbackBlockedByPermission = false;
-
-  @override
-  bool get usingLocalFallback => _usingFallback;
-
-  /// MYTV/db 本地兜底候选挑选（2026-11-29 用户令）：扫
-  /// MYTV/db 下的 .db 文件（排除工作库自身与导入暂存/备份
-  /// 残留），逐个探结构（女优库结构才算数），按格式标记分
-  /// 级优先：瘦身库标记（format='actress_library_slim') 最
-  /// 先，其次合并库标记（format='actress_library'），无标记
-  /// 的最后；同级之内文件大者优先（数据更全）。瘦身必须按
-  /// 标记排在原完整库前面——只按大小排，950MB 的原库永远
-  /// 压着 256MB 的瘦身库，兜底就永远轮不到现行格式。探针
-  /// 走只读连接、探完即关，不改文件一字。目录探不到/不存
-  /// 在回 null（被权限挡住时另记 openFallbackBlockedNote）。
-  @override
-  Future<String?> localFallbackDbPath() async {
-    try {
-      final bind = await mytvBindProvider().ensureBound();
-      final Directory dir;
-      if (bind.bound) {
-        dir = bind.jsonDir;
-        _fallbackBlockedByPermission = false;
-      } else {
-        // 只读路（2026-11-29 对齐凡人绑定阶梯的只读路）：绑定
-        // 没成（写探针没过）不再一票否决兜底——兜底只需要
-        // 读，单独只读探 MYTV/db，探得到照常扫候选（安卓 10
-        // 读权限、容器只读放行等场景就靠这条）；探不到且是
-        // 缺权限挡的，记下来给界面出中文引导，不许无声无兜底。
-        final probe = await mytvBindProvider().probeDbDirForRead();
-        final probedDir = probe.dbDir;
-        if (probedDir == null) {
-          _fallbackBlockedByPermission =
-              bind.needsPermission || probe.needsPermission;
-          return null;
-        }
-        dir = probedDir;
-        _fallbackBlockedByPermission = false;
-      }
-      if (!dir.existsSync()) return null;
-      final workingPath = await actressWorkingDbPath();
-      final candidates = <File>[];
-      List<FileSystemEntity> entries;
-      try {
-        entries = dir.listSync();
-      } catch (_) {
-        // 目录在、列不出来：多半是权限在列目录这一层挡的。
-        _fallbackBlockedByPermission = bind.needsPermission;
-        return null;
-      }
-      for (final entity in entries) {
-        if (entity is! File) continue;
-        final name = path.basename(entity.path);
-        if (!name.toLowerCase().endsWith('.db')) continue;
-        if (name.contains('.importing') || name.contains('.bak')) {
-          continue;
-        }
-        if (entity.path == workingPath) continue;
-        try {
-          if (entity.lengthSync() == 0) continue;
-        } catch (_) {
-          continue;
-        }
-        candidates.add(entity);
-      }
-      final probed = <({File file, int tier})>[];
-      for (final file in candidates) {
-        if (!await _looksLikeVideoLibraryDb(file.path)) continue;
-        probed.add((file: file, tier: await _libraryMarkTier(file.path)));
-      }
-      probed.sort((a, b) {
-        if (a.tier != b.tier) return a.tier.compareTo(b.tier);
-        return b.file.lengthSync().compareTo(a.file.lengthSync());
-      });
-      return probed.isEmpty ? null : probed.first.file.path;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  /// 兜底候选的格式标记级别：0 = 瘦身库标记、1 = 合并库标
-  /// 记、2 = 无标记（或探不出）。schema_meta 里 format 的值
-  /// 说了算。
-  Future<int> _libraryMarkTier(String filePath) async {
-    Database? probe;
-    try {
-      probe = await openDatabase(
-        filePath,
-        readOnly: true,
-        singleInstance: false,
-      );
-      final rows = await probe.rawQuery(
-        "SELECT value FROM schema_meta WHERE key = 'format' LIMIT 1",
-      );
-      if (rows.isEmpty) return 2;
-      final format = rows.first['value']?.toString() ?? '';
-      if (format == actressDbSlimLibraryMarker) return 0;
-      if (format == actressDbMergedLibraryMarker) return 1;
-      return 2;
-    } catch (_) {
-      return 2;
-    } finally {
-      await probe?.close();
-    }
-  }
-
   @override
   Future<List<({String name, int count})>> mainCategoryFacets() async {
     try {
@@ -1605,9 +1435,9 @@ class SqfliteActressDatabase implements ActressDatabase {
       stat = null;
     }
     if (stat == null || stat.type == FileSystemEntityType.notFound) {
-      // 工作库文件不在：可能正绑着 MYTV/db 本地兜底（导入
-      // 失败后的自动落点）——绑着就不算没库；没绑时试开一
-      // 次（开库层会自己落兜底），开成才算重载成功。
+      // 工作库文件不在（没导入/被删）：连接还开着就不算没
+      // 库；没开时试开一次——开库层只认工作库、没文件必然
+      // 抛没导入错，落到下面的没导入报错口径。
       final openedNow = _db;
       if (openedNow != null && openedNow.isOpen) {
         return (reloaded: false, error: null);
@@ -1666,9 +1496,8 @@ class SqfliteActressDatabase implements ActressDatabase {
     }
     if (opened == null) {
       // 还没开过库：下次 _open 会按当前文件开；手动重载时在这里
-      // 开一次就算重载。开到的可能是工作库、也可能是 MYTV/db
-      // 本地兜底（_openNow 自己落点，_openedPath 已在里面记好，
-      // 这里不许再按工作库路径覆写）。
+      // 开一次就算重载（_openNow 自己记 _openedPath，这里不许
+      // 再按工作库路径覆写）。
       if (!force) return (reloaded: false, error: null);
       try {
         await _open();
@@ -1691,13 +1520,6 @@ class SqfliteActressDatabase implements ActressDatabase {
     _openFuture = Future.value(candidate);
     _openedPath = currentPath;
     _openedSignature = signature;
-    // 换到的一定是内部工作库：兜底标志与兜底说明一并退
-    // 场。此前这条换库路只换连接不退标志——兜底态导入成
-    // 功后 usingLocalFallback 永远是真、兜底说明也留着，
-    // 与 _openNow 的落点口径分叉（2026-11-29 验收实测）。
-    _usingFallback = false;
-    _openFallbackNote = null;
-    _fallbackBlockedByPermission = false;
     await old?.close();
     return (reloaded: true, error: null);
   }
@@ -4033,11 +3855,6 @@ class SqfliteActressDatabase implements ActressDatabase {
     // 2026-11-21 视频库：标志也清掉，下次开库由 _openDbAt 重算，
     // 不让旧标志挂在新库上。
     _videoLibraryMode = false;
-    // 兜底态一并退场：下次开库由 _openNow 重算，不让旧库的
-    // 兜底标志/被权限挡住的记录挂到新库上。
-    _usingFallback = false;
-    _openFallbackNote = null;
-    _fallbackBlockedByPermission = false;
     // 结构探针缓存也清掉：下次开库是新连接，重探。
     _resetProbes();
     await db?.close();
@@ -4430,13 +4247,6 @@ class MemoryActressDatabase implements ActressDatabase {
     ]..sort((a, b) => b.count.compareTo(a.count));
     return out;
   }
-
-  /// 内存库没有本地文件兜底（测试/预览用）：恒回 null/false。
-  @override
-  Future<String?> localFallbackDbPath() async => null;
-
-  @override
-  bool get usingLocalFallback => false;
 
   @override
   Future<void> setMissavRank(int personId, int rank) async {
@@ -4998,12 +4808,6 @@ class MemoryActressDatabase implements ActressDatabase {
   Future<({bool reloaded, String? error})> reloadIfChanged({
     bool force = false,
   }) async => (reloaded: false, error: null);
-
-  @override
-  String? get openFallbackNote => null;
-
-  @override
-  String? get openFallbackBlockedNote => null;
 
   @override
   Future<void> close() async {}

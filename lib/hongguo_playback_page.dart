@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -17,6 +18,7 @@ import 'hongguo_season_countdown.dart';
 import 'hongguo_series.dart';
 import 'local_store.dart';
 import 'models.dart';
+import 'picture_in_picture_policy.dart';
 import 'playback_foreground.dart';
 import 'playback_preferences.dart';
 import 'sleep_timer.dart';
@@ -306,6 +308,14 @@ class _HongguoPlaybackPageState extends State<HongguoPlaybackPage> {
   AppOrientationController? _orientationController;
   bool _television = false;
   bool _playbackServiceHeld = false;
+
+  // 画中画接线（与主播放页同一通道口径，政策层共用）。
+  bool _pipSupported = false;
+  bool _pipActive = false;
+  bool _pipRequested = false;
+  bool _pipHandlerInstalled = false;
+  String? _pipSyncKey;
+  bool get _pipVisible => _pipActive || _pipRequested;
   String? _commentDramaId;
   HongguoCommentPage? _commentPage;
 
@@ -345,6 +355,7 @@ class _HongguoPlaybackPageState extends State<HongguoPlaybackPage> {
     );
     _sleepTimer = SleepTimerController(onExpire: _onSleepTimerExpired);
     _player.addListener(_onPlayerChanged);
+    _configurePictureInPicture();
     unawaited(_playCurrent());
   }
 
@@ -357,6 +368,10 @@ class _HongguoPlaybackPageState extends State<HongguoPlaybackPage> {
 
   @override
   void dispose() {
+    if (_pipHandlerInstalled) {
+      _disarmPictureInPicture();
+      AppDevice.channel.setMethodCallHandler(null);
+    }
     _cancelSeasonCountdown();
     _recoveryTimer?.cancel();
     _recoveryTimer = null;
@@ -470,6 +485,7 @@ class _HongguoPlaybackPageState extends State<HongguoPlaybackPage> {
 
   // 播放器状态变化：播起来清恢复态，出错走恢复预算。
   void _onPlayerChanged() {
+    unawaited(_syncPictureInPictureParams());
     final error = _player.error;
     if (error == null) {
       if (_player.hasVideo &&
@@ -484,6 +500,186 @@ class _HongguoPlaybackPageState extends State<HongguoPlaybackPage> {
     if (error == _lastPlayerError) return;
     _lastPlayerError = error;
     _onPlaybackFailure(error);
+  }
+
+  // ===== 画中画接线（通道口径与主播放页一致，政策层共用） =====
+
+  void _configurePictureInPicture() {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    _pipHandlerInstalled = true;
+    AppDevice.channel.setMethodCallHandler((call) async {
+      if (call.method == 'pictureInPictureChanged') {
+        final arguments = call.arguments;
+        final active = arguments is Map && arguments['active'] == true;
+        _setPictureInPictureStatus(active: active);
+      }
+      if (call.method == 'pictureInPictureAction') {
+        // 小窗播放/暂停按钮：已在目标态时不动（政策层判定）。
+        final action = pipRemoteActionFromArguments(call.arguments);
+        if (pipActionNeedsToggle(action, playing: _player.playing)) {
+          unawaited(_togglePlay());
+        }
+      }
+    });
+    unawaited(_refreshPictureInPictureStatus());
+  }
+
+  Future<void> _refreshPictureInPictureStatus() async {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    try {
+      final status = await AppDevice.channel.invokeMapMethod<String, dynamic>(
+        'pictureInPictureStatus',
+      );
+      if (!mounted) return;
+      _setPictureInPictureStatus(
+        supported: status?['supported'] == true,
+        active: status?['active'] == true,
+      );
+    } on PlatformException {
+      if (mounted) _setPictureInPictureStatus(supported: false, active: false);
+    } on MissingPluginException {
+      if (mounted) _setPictureInPictureStatus(supported: false, active: false);
+    }
+  }
+
+  void _setPictureInPictureStatus({
+    bool? supported,
+    bool? active,
+    bool? requested,
+  }) {
+    final nextSupported = supported ?? _pipSupported;
+    final nextActive = active ?? _pipActive;
+    final nextRequested = requested ?? (nextActive ? false : _pipRequested);
+    void assign() {
+      _pipSupported = nextSupported;
+      _pipActive = nextActive;
+      _pipRequested = nextRequested;
+    }
+
+    if (mounted) {
+      setState(assign);
+    } else {
+      assign();
+    }
+    unawaited(_syncPictureInPictureParams());
+  }
+
+  /// 布防下达：偏好开＋设备可用＋有画面且正在播才布防，
+  /// 播放态与宽高比一并带上。参数没变不重复下达（键去重）。
+  Future<void> _syncPictureInPictureParams() async {
+    if (defaultTargetPlatform != TargetPlatform.android || _television) {
+      return;
+    }
+    final playing = _player.playing;
+    final enabled =
+        _pipSupported &&
+        widget.store.playbackPreferences.autoPictureInPicture &&
+        playing &&
+        _player.hasVideo;
+    final arguments = pipConfigureArguments(
+      enabled: enabled,
+      playing: playing,
+      aspectRatio: hongguoVideoAspect(_player),
+    );
+    final key =
+        '${arguments['enabled']}:${arguments['playing']}:'
+        '${arguments['width']}:${arguments['height']}';
+    if (key == _pipSyncKey) return;
+    _pipSyncKey = key;
+    try {
+      await AppDevice.channel.invokeMethod<void>(
+        'configurePictureInPicture',
+        arguments,
+      );
+    } on PlatformException {
+      // 原生未接此方法的旧包静默，不影响播放。
+    } on MissingPluginException {}
+  }
+
+  /// 退页时撤防：不把布防状态留给下一个页面。
+  void _disarmPictureInPicture() {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    _pipSyncKey = null;
+    unawaited(
+      AppDevice.channel
+          .invokeMethod<void>(
+            'configurePictureInPicture',
+            pipConfigureArguments(
+              enabled: false,
+              playing: false,
+              aspectRatio: null,
+            ),
+          )
+          .catchError((Object _) {}),
+    );
+  }
+
+  Future<void> _enterPictureInPicture() async {
+    if (!_pipSupported ||
+        _television ||
+        !_player.hasVideo ||
+        _player.loading ||
+        _player.error != null) {
+      return;
+    }
+    final pipSize = pipAspectSize(hongguoVideoAspect(_player));
+    _setPictureInPictureStatus(requested: true);
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
+    final arguments = <String, int>{
+      'width': pipSize.width,
+      'height': pipSize.height,
+    };
+    final sourceRect = _pictureInPictureSourceRect();
+    if (sourceRect != null) arguments.addAll(sourceRect);
+    try {
+      final status = await AppDevice.channel.invokeMapMethod<String, dynamic>(
+        'enterPictureInPicture',
+        arguments,
+      );
+      if (!mounted) return;
+      final supported = status?['supported'] == true;
+      final active = status?['active'] == true;
+      final requested = status?['requested'] == true;
+      _setPictureInPictureStatus(
+        supported: supported,
+        active: active,
+        requested: requested && !active,
+      );
+      if (!supported || (!active && !requested)) {
+        _note('当前设备不支持画中画');
+      }
+    } on PlatformException {
+      _setPictureInPictureStatus(requested: false);
+      _note('无法进入画中画，请检查系统权限');
+    } on MissingPluginException {
+      _setPictureInPictureStatus(supported: false, requested: false);
+      _note('当前平台不支持画中画');
+    }
+  }
+
+  Map<String, int>? _pictureInPictureSourceRect() {
+    final paneContext = _videoAreaKey.currentContext;
+    final renderObject = paneContext?.findRenderObject();
+    if (paneContext == null ||
+        renderObject is! RenderBox ||
+        !renderObject.hasSize) {
+      return null;
+    }
+    final topLeft = renderObject.localToGlobal(Offset.zero);
+    final size = renderObject.size;
+    final ratio =
+        MediaQuery.maybeOf(paneContext)?.devicePixelRatio ??
+        View.of(paneContext).devicePixelRatio;
+    final left = (topLeft.dx * ratio).round().clamp(0, 100000);
+    final top = (topLeft.dy * ratio).round().clamp(0, 100000);
+    final right = ((topLeft.dx + size.width) * ratio).round().clamp(0, 100000);
+    final bottom = ((topLeft.dy + size.height) * ratio).round().clamp(
+      0,
+      100000,
+    );
+    if (right <= left || bottom <= top) return null;
+    return {'left': left, 'top': top, 'right': right, 'bottom': bottom};
   }
 
   // 播放失败入口：记失败教训，按预算排一次重试；预算耗尽出恢复 UI。
@@ -587,6 +783,15 @@ class _HongguoPlaybackPageState extends State<HongguoPlaybackPage> {
     );
     try {
       await widget.store.saveWatch(entry);
+      // 分集断点同步落一份（续播事实源）：看完 ≥95% 由存储口径
+      // 自动转删除，下次从头。
+      await widget.store.saveResumePoint(
+        source: widget.drama.source,
+        workId: widget.drama.id,
+        episodeNumber: detail.episodes[_episode].number,
+        position: position,
+        duration: duration,
+      );
     } catch (_) {}
     // 云端进度上传（唯一一处）：本机已存好后，把同一条进度入队发云端；
     // 未登录或未建账号 store 时直接跳过，不影响本机保存。
@@ -675,6 +880,15 @@ class _HongguoPlaybackPageState extends State<HongguoPlaybackPage> {
       } else if (!_usedStartPosition && _episode == widget.initialEpisode) {
         start = widget.startPosition;
         _usedStartPosition = true;
+      }
+      if (start <= 0) {
+        // 记忆播放：冷开或切集没人给位置时，按这一集的断点续上
+        // （断点由 _saveCurrentPosition 与其他播放面共用同一存储）。
+        start = widget.store.resumeStartFor(
+          source: widget.drama.source,
+          workId: widget.drama.id,
+          episodeNumber: detail.episodes[episodeIndex].number,
+        );
       }
       if (!mounted || token != _playToken) return;
       // 已 pin 清晰度时直接按该档重新取流（不用预取的旧计划，否则档位
@@ -1324,12 +1538,16 @@ class _HongguoPlaybackPageState extends State<HongguoPlaybackPage> {
     final size = MediaQuery.sizeOf(context);
     const barHeight = 56.0;
     final videoHeight = size.height * 0.42;
-    final videoTop = _fullscreen ? 0.0 : barHeight;
+    // 画中画在场时与全屏同处理：视频区满幅、其余层不挂。
+    // 只改 Positioned 的边与兄弟层有无，视频区子树结构恒定，
+    // 免得原生表面重挂黑屏（同全屏切换的既有纪律）。
+    final fullBleed = _fullscreen || _pipVisible;
+    final videoTop = fullBleed ? 0.0 : barHeight;
     return Scaffold(
       backgroundColor: Colors.black,
       body: SafeArea(
-        top: !_fullscreen,
-        bottom: !_fullscreen,
+        top: !fullBleed,
+        bottom: !fullBleed,
         child: Stack(
           fit: StackFit.expand,
           children: [
@@ -1337,11 +1555,11 @@ class _HongguoPlaybackPageState extends State<HongguoPlaybackPage> {
               left: 0,
               right: 0,
               top: videoTop,
-              height: _fullscreen ? null : videoHeight,
-              bottom: _fullscreen ? 0 : null,
+              height: fullBleed ? null : videoHeight,
+              bottom: fullBleed ? 0 : null,
               child: _videoArea(),
             ),
-            if (!_fullscreen) ...[
+            if (!_pipVisible && !_fullscreen) ...[
               Positioned(
                 top: 0,
                 left: 0,
@@ -1356,7 +1574,8 @@ class _HongguoPlaybackPageState extends State<HongguoPlaybackPage> {
                 bottom: 0,
                 child: _infoArea(),
               ),
-            ] else ...[
+            ],
+            if (!_pipVisible && _fullscreen) ...[
               Positioned(
                 top: 0,
                 left: 0,
@@ -1461,6 +1680,15 @@ class _HongguoPlaybackPageState extends State<HongguoPlaybackPage> {
             ),
           ),
         ),
+        if (_pipSupported && _player.hasVideo)
+          IconButton(
+            icon: const Icon(
+              Icons.picture_in_picture_alt_rounded,
+              color: Colors.white,
+            ),
+            tooltip: '画中画',
+            onPressed: _enterPictureInPicture,
+          ),
         IconButton(
           icon: const Icon(Icons.more_vert_rounded, color: Colors.white),
           tooltip: '更多',

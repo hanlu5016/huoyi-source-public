@@ -32,8 +32,8 @@ import 'plugin_share_intent.dart';
 import 'profiles_screen.dart';
 import 'cloud_drive/cloud_credential_store.dart';
 import 'cloud_drive/cloud_drive_stations.dart';
+import 'cloud_scrape/scrape_ad_disposal.dart';
 import 'cloud_scrape/scrape_auto_runner.dart';
-import 'cloud_scrape/scrape_service.dart';
 import 'net_resilience/net_resilience_settings.dart';
 import 'nexhub_scraper/network/network_config_service.dart';
 import 'nexhub_scraper/network/runtime/nexhub_http_overrides.dart';
@@ -225,21 +225,41 @@ class _AppBootstrapState extends State<AppBootstrap>
         );
         // 网盘刮削后台自动：根目录取数走仓库目录口（与网盘站
         // 浏览同一条链），登录态喂给自动队列（起登录轮）。
-        CloudScrapeAutoRunner.instance.attachRootLister((
+        CloudScrapeAutoRunner.instance.attachFolderLister((
           providerId,
+          folderId,
+          page,
         ) async {
-          final page = await repository.catalog(
+          final result = await repository.catalog(
             'cloud:$providerId',
-            page: 1,
+            page: page,
+            category: folderId,
           );
-          return [
-            for (final drama in page.items)
-              ScrapeItemRef(
-                key: drama.id,
-                fileName: drama.title,
-                providerId: providerId,
-              ),
-          ];
+          return ScrapeFolderPage(
+            hasMore: result.hasMore,
+            items: [
+              for (final drama in result.items)
+                ScrapeDiscoverItem(
+                  key: drama.id,
+                  fileName: drama.title,
+                  isFolder: drama.isFolder,
+                  folderId: drama.folderId,
+                ),
+            ],
+          );
+        });
+        // 广告处置真移：走仓库的分类夹移动（引擎按名建
+        // 「广告·未识别」夹、幂等、不支持/移不动返回
+        // false → 自动队列转虚拟集中并记日志）。
+        CloudScrapeAutoRunner.instance.attachAdMover((
+          providerId,
+          itemKey,
+        ) async {
+          return repository.moveCloudItemToCategoryFolder(
+            providerId: providerId,
+            dramaId: itemKey,
+            category: adCollectionName,
+          );
         });
         unawaited(
           CloudScrapeAutoRunner.instance.onStationsRefreshed(
