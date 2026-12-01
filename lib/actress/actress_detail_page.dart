@@ -814,6 +814,17 @@ class _ActressDetailPageState extends State<ActressDetailPage> {
             store: widget.store,
             avId: actressPlayAvId(currentWork),
             titleQuery: currentWork.displayTitle,
+            // 2026-12-01：换源进度可见——检测每个源时提示
+            // "正在检测源 3/12：XX"，不再干等"找最快路线"。
+            onProgress: (tried, total, siteName) {
+              if (!mounted) return;
+              ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                SnackBar(
+                  content: Text('正在检测源 $tried/$total：$siteName'),
+                  duration: const Duration(seconds: 2),
+                ),
+              );
+            },
           ),
         );
     // 预约线路（2026-11-30 预约切线）：用户给这部作品指定
