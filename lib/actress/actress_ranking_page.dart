@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'actress_database.dart';
 import 'actress_detail_page.dart';
+import 'actress_film_library.dart';
 import 'actress_json_fallback.dart' show normalizeActressJsonName;
 import 'actress_models.dart';
 import 'actress_widgets.dart';
@@ -37,11 +38,17 @@ class ActressRankingPage extends StatefulWidget {
     required this.store,
     required this.database,
     this.javdbClient,
+    this.filmDb,
   });
 
   final AppRepository repository;
   final LocalStore store;
   final ActressDatabase database;
+
+  /// 2026-12-01 修复：排行榜页点人物进详情页时透传播放地址库
+  /// 服务。不传时详情页自建，但排行榜页退场/换库后实例状态可能
+  /// 已失效，导致「有作品卡片但点播报无播放地址」。
+  final FilmLibraryService? filmDb;
 
   /// 测试注入：JavDB 榜客户端；不传时现建真客户端。
   final JavdbApiClient? javdbClient;
@@ -140,6 +147,7 @@ class _ActressRankingPageState extends State<ActressRankingPage> {
           repository: widget.repository,
           store: widget.store,
           database: widget.database,
+          filmDb: widget.filmDb,
           javdbClient: JavdbApiClient(),
         ),
       ),
