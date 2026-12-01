@@ -8,7 +8,6 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
     <!-- 换图标兜底：桌面快捷方式。ShortcutManagerCompat 在老版本安卓上
          走传统广播固定快捷方式，需要这个普通权限（无需动态申请）；
          新版本走系统固定快捷方式流程，不用它。 -->
