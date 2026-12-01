@@ -2030,6 +2030,9 @@ class _ActressNvkuPageState extends State<ActressNvkuPage> {
           repository: widget.repository,
           store: widget.store,
           database: widget.database ?? SqfliteActressDatabase.instance,
+          // 2026-12-01 修复：透传播放地址库服务，排行榜点人物进
+          // 详情页后能按番号从库里读到播放地址（有资源/能播）。
+          filmDb: _filmService ?? widget.filmService,
         ),
       ),
     );
