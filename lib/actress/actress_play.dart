@@ -81,6 +81,7 @@ class ActressPlayChain {
     FeedProbeFetch? verifyFetch,
     this.verifyTimeout = const Duration(seconds: 8),
     this.preferSiteId,
+    this.onProgress,
   }) : verifyFetch = verifyFetch ?? probeStreamHead,
        _probeService =
            probeService ??
@@ -91,8 +92,23 @@ class ActressPlayChain {
              concurrency: 6,
              maxVersions: 1,
            ) {
+    // 2026-12-01 修复：候选池纳入"片库源"——已登录的网盘站
+    // （cloud:<网盘>，SourceSite.cloudDriveSites，如 115/夸克/百度）
+    // 之前只在网盘浏览页可用，不进跨站换源候选。片库里已存的
+    // 同一部作品往往能直接从网盘播（替代失效的外部站点），因此
+    // 把已登录网盘站追加进候选池（去重、仍受 siteVisible 控制）。
+    final baseSites = candidateSites ?? store.visibleSources;
+    final cloudSites = SourceSite.cloudDriveSites.values.where(
+      (s) => store.siteVisible(s.id),
+    );
+    final seenSites = <String>{for (final s in baseSites) s.id};
+    final allSites = <SourceSite>[
+      ...baseSites,
+      for (final s in cloudSites)
+        if (!seenSites.contains(s.id)) s,
+    ];
     final plans = planCrossSiteRows(
-      sites: candidateSites ?? store.visibleSources,
+      sites: allSites,
       siteVisible: store.siteVisible,
     );
     final fallbackOrder = <String, int>{
@@ -173,6 +189,11 @@ class ActressPlayChain {
 
   /// 作品自己记的站 id（如 'chaoliu'）：在它所属波次里排最前。
   final String? preferSiteId;
+
+  /// 2026-12-01 新增：换源进度回调。每起跑一个站的探活就回调一次，
+  /// 带（已试站数、当前站名、候选总数），供 UI 显示
+  /// "正在检测源 3/12：XX"，让换源过程可见，而不是干等"找最快路线"。
+  final void Function(int tried, int total, String siteName)? onProgress;
 
   final _candidates = <ActressPlayCandidate>[];
   var _next = 0;
@@ -370,6 +391,16 @@ class ActressPlayChain {
           continue;
         }
         _triedSources.add(siteId);
+        // 2026-12-01：让换源过程可见——每起跑一个站就回调进度。
+        final siteName = SourceSite.byId(siteId)?.name ?? siteId;
+        onProgress?.call(
+          _triedSources.length,
+          _initialFallback.length +
+              _initialMissav.length +
+              _initialEager.length +
+              _initialLazy.length,
+          siteName,
+        );
         final result = await _probeService.probeProvider(
           plan.provider,
           siteId,
