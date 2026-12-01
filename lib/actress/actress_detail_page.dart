@@ -299,16 +299,27 @@ class _ActressDetailPageState extends State<ActressDetailPage> {
     final person = _person;
     if (person == null) return;
     final fallback = widget.fallback ?? ActressJsonFallback();
-    // DB 提供方接法（与列表页同一接法）：测试注入的 filmDb 优先；
-    // 测试注入的 fallback 不接提供方，保持老行为。列表页传来的
-    // fallback 自带 filmDb，这里不动它。
+    // DB 提供方接法：测试注入的 filmDb 优先；测试注入的 fallback
+    // 不接提供方，保持老行为。
+    // 2026-12-01 修复（首页能播/其它页报无播放地址）：
+    // 列表页 push 详情页后，列表页 dispose 会 close 掉它那个
+    // FilmLibraryService（同时是 widget.fallback.filmDb）。旧逻辑
+    // 在 widget.fallback != null 且未注入 filmDb 时两个分支都不进，
+    // 详情页就拿着一个已关闭的 filmDb 去 entriesForCodes，读不到
+    // 任何地址 → dbRows 空 → 报「无播放地址」。
+    // 修法：fallback 自带的 filmDb 若不可用（已关闭/路径不符），
+    // 一律用本页自建的 service 顶上——它会在 entriesForCodes 里
+    // 自己 _ensureFilmOpen() 重新打开数据库。
     final injectedFilmDb = widget.filmDb;
     if (injectedFilmDb != null) {
       fallback.filmDb = injectedFilmDb;
-    } else if (widget.fallback == null) {
-      fallback.filmDb ??= _filmDbService ??= FilmLibraryService(
-        database: widget.database,
-      );
+    } else {
+      final inherited = fallback.filmDb;
+      if (inherited is! FilmLibraryService || !inherited.isOpen) {
+        fallback.filmDb = _filmDbService ??= FilmLibraryService(
+          database: widget.database,
+        );
+      }
     }
     final site = widget.siteFilter == ActressSiteFilter.all
         ? null
