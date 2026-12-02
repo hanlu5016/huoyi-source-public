@@ -546,7 +546,7 @@ class AutoSourceAnalyzerV2 {
 
   Future<AutoSourceDetailSample> _sampleDetail(String url) async {
     final body = await _fetch(url);
-    if (body == null) return const AutoSourceDetailSample(detailUrl: url);
+    if (body == null) return AutoSourceDetailSample(detailUrl: url);
     final doc = html_parser.parse(body);
 
     // ---- 详情字段 ----
