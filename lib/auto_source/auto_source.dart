@@ -12,7 +12,6 @@ import '../content_http.dart';
 ///
 /// 生成的是项目原生 XBPQ 规则（native/core/provider_xbpq.go 可解析），
 /// 交给 RuleEditorScreen 预览/试跑/导入。
-library;
 
 enum AutoSourceKind { maccms, json, html, blocked }
 
@@ -112,7 +111,7 @@ class AutoSourceAnalyzer {
     final base = uri != null ? '${uri.scheme}://${uri.host}/' : '$url/';
     final rule = <String, String>{
       '主页url': base,
-      '分类': '全部$1',
+      '分类': r'全部$1',
       '分类url': '${base}vod-list-id-{cateId}-pg-{catePg}.html',
     };
     switch (kind) {
@@ -143,7 +142,7 @@ class AutoSourceAnalyzer {
     rule.putIfAbsent('详情url', () => '${base}detail/{id}.html');
     rule.putIfAbsent('播放数组', () => "mac_url='&&'||<li&&</li>");
     rule.putIfAbsent('播放列表', () => '#');
-    rule.putIfAbsent('播放标题', () => '&&$');
+    rule.putIfAbsent('播放标题', () => r'&&$');
     rule.putIfAbsent('播放链接', () => r'$&&');
     return rule;
   }
@@ -170,7 +169,7 @@ class AutoSourceAnalyzer {
         final start = m.start;
         final end = (start + 600).clamp(0, body.length);
         final window = body.substring(start, end);
-        for (final h in RegExp(r'href=["\']([^"\']+)').allMatches(window)) {
+        for (final h in RegExp(r'href=.([^\s>]+).').allMatches(window)) {
           hrefs.add(h.group(1)!);
         }
       }
