@@ -4,7 +4,7 @@ import '../core_bridge.dart' show AppRepository;
 import '../local_store.dart';
 import '../rule_editor_screen.dart';
 import 'auto_source_v2.dart';
-import 'element_picker_screen.dart';
+import '../element_picker_screen.dart';
 
 /// 自动写源页 v2（方案B增强）：输入网址 → 深度分析（分类/详情/播放/JS）
 /// → 预览 → 人工对照微调 → 规则编辑器试跑/导入。
