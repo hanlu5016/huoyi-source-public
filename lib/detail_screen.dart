@@ -13,6 +13,7 @@ import 'atmosphere_background.dart';
 import 'catalog_browser.dart';
 import 'content_crypto.dart';
 import 'crosssite_probe.dart';
+import 'crosssite_probe_section.dart';
 import 'ios_dialogs.dart';
 import 'core_bridge.dart';
 import 'cloud_drive/cloud_115_offline.dart';
@@ -2067,6 +2068,60 @@ class _DetailScreenState extends State<DetailScreen> {
     if (mounted) {
       setState(() {});
     }
+  }
+
+  // ---------- 2026-12-02：显式播放源探测/线路区（对齐 moytv 详情页模式） ----------
+
+  /// 跨站选线路区：带番号的片才显示，显式列出各站探测结果
+  /// （查询中/找到 N 个版本/无此片/查询失败），点 found 行直接播。
+  Widget _crossSiteSection(Drama drama) {
+    final avId = extractAvId(
+      title: drama.title,
+      id: drama.id,
+      sourceId: drama.sourceId,
+    );
+    if (avId == null) return const SizedBox.shrink();
+    return CrossSiteProbeSection(
+      key: ValueKey('crosssite-$avId-${drama.source}-${drama.id}'),
+      repository: widget.repository,
+      store: widget.store,
+      avId: avId,
+      currentSourceId: drama.source,
+      onPlayLine: _playCrossSite,
+    );
+  }
+
+  /// 在线线路区：带番号的片自动按番号去 123AV/PH/AV01/Jable
+  /// 搜线路、追加成可点行；与跨站区并行，互不阻塞。
+  Widget _actressOnlineLinesSection(Drama drama) {
+    final avId = extractAvId(
+      title: drama.title,
+      id: drama.id,
+      sourceId: drama.sourceId,
+    );
+    if (avId == null) return const SizedBox.shrink();
+    return ActressOnlineLinesSection(
+      key: ValueKey('actress-lines-$avId-${drama.source}-${drama.id}'),
+      code: avId,
+      onPlay: (detail) => unawaited(_playActressOnlineLine(detail)),
+      sources: kActressLineSources,
+      repository: widget.repository,
+    );
+  }
+
+  /// 在线线路起播：解析/嗅探只负责取链，地址连请求头递给正式
+  /// 播放器（pushPlayer），不在网页里播。
+  Future<void> _playActressOnlineLine(DramaDetail detail) async {
+    _frameService.cancel();
+    await pushPlayer<void>(
+      context,
+      detail: detail,
+      initialIndex: 0,
+      repository: widget.repository,
+      store: widget.store,
+      queue: widget.queue,
+    );
+    if (mounted) setState(() {});
   }
 
   /// 内嵌播放耗尽：向换线回调要下一条线路，有就关内嵌、推新线
@@ -5705,6 +5760,10 @@ class _DetailScreenState extends State<DetailScreen> {
         if (_showCastRow(drama)) _castChipsRow(drama),
         const SizedBox(height: 12),
         _sourceSwitcher(drama),
+        // 2026-12-02：显式播放源探测结果 + 在线线路（对齐 moytv
+        // 详情页模式）：各源测试状态可见、可手动点选切换。
+        _crossSiteSection(drama),
+        _actressOnlineLinesSection(drama),
         if (drama.onlineDate.isNotEmpty ||
             drama.heat.isNotEmpty ||
             drama.views.isNotEmpty)
