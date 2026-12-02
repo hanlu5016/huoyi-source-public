@@ -1,3 +1,5 @@
+library;
+
 import 'dart:convert';
 
 import 'package:html/parser.dart' as html_parser;
@@ -14,8 +16,6 @@ import '../content_http.dart';
 /// 4. 播放层取样：从详情页找播放入口，抽 播放数组/播放列表/播放链接
 /// 5. 分页识别：从「下一页」链接推断 {catePg} 位置
 /// 6. 选择器模式（p:）优先：对结构化页面生成 p: 规则（比字符串截取稳）
-library;
-
 enum AutoSourceKindV2 { maccms, jsonApi, html, jsEmbedded, blocked }
 
 class AutoSourceDetailSample {
@@ -215,7 +215,7 @@ class AutoSourceAnalyzerV2 {
     final out = <(String, Object)>[];
     // __NEXT_DATA__
     final nd = RegExp(
-      r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
+      r"""<script[^>]+id=["']__NEXT_DATA__["'][^>]*>(.*?)</script>""",
       dotAll: true,
     ).firstMatch(html);
     if (nd != null) {
