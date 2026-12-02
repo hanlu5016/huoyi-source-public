@@ -126,10 +126,15 @@ class AutoSourceAnalyzer {
     final rule = <String, String>{
       '主页url': base,
       '分类': r'全部$1',
-      '分类url': '${base}vod-list-id-{cateId}-pg-{catePg}.html',
+      // 2026-12-02 修复：分类url 不能对任何站都套 MacCMS 假路径，
+      // 否则通用 HTML 站试跑必然 404。默认用用户输入的原网址
+      // （那个页面就是列表页）；MacCMS 分支下面再覆盖成真模板。
+      '分类url': url,
     };
     switch (kind) {
       case AutoSourceKind.maccms:
+        // 只有确认是 MacCMS 才用它的分类模板
+        rule['分类url'] = '${base}vod-list-id-{cateId}-pg-{catePg}.html';
         rule.addAll({
           '数组': '<a class="myui-vodlist__thumb"&&</a>||<div class="module-item"&&</div>',
           '标题': 'title="&&"',
@@ -161,6 +166,34 @@ class AutoSourceAnalyzer {
     return rule;
   }
 
+  /// 频次评分：8~120 是列表卡片典型区间，给最高分；
+  /// 太少（网格容器）或太多（标签/装饰）都降权。
+  int _freqScore(int n) {
+    if (n >= 8 && n <= 120) return 30;
+    if (n >= 5 && n < 8) return 15;
+    if (n > 120 && n <= 300) return 10;
+    return 0;
+  }
+
+  /// class 名含"卡片/条目"语义的加分（用于优先选内容容器而非标签）。
+  int _cardScore(String cls) {
+    final c = cls.toLowerCase();
+    var s = 0;
+    if (c.contains('card')) s += 4;
+    if (c.contains('item')) s += 3;
+    if (c.contains('vod')) s += 3;
+    if (c.contains('list')) s += 2;
+    if (c.contains('grid')) s += 2;
+    if (c.contains('poster')) s += 1;
+    // 明显的子元素（cover/link/score/badge/title）降权，优先父容器
+    if (RegExp(r'(__|-)').hasMatch(c) &&
+        ['cover', 'link', 'score', 'badge', 'title', 'overlay', 'circle', 'label']
+            .any((k) => c.endsWith(k))) {
+      s -= 5;
+    }
+    return s;
+  }
+
   /// 通用 HTML：找重复≥3次、块内含多样链接的 class 容器。
   Map<String, String> _inferHtml(String body) {
     final freq = <String, int>{};
@@ -170,9 +203,19 @@ class AutoSourceAnalyzer {
       }
     }
     final cands = freq.entries.where((e) => e.value >= 3).toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
+      // 2026-12-02：优先"卡片/条目"容器（名字含 card/item/list/vod），
+      // 再按频次。否则纯按次数会选中 tag/label 这类非内容容器
+      // （实测 hg-tag 162 次 > hg-drama-card 46 次，选错锚点）。
+      ..sort((a, b) {
+        // 综合分 = 语义分 * 10 + 频次分。频次 8~120 是"卡片列表"的
+        // 典型区间（网格容器只有几个、tag 有上百个，都降权）。
+        final sa = _cardScore(a.key) * 10 + _freqScore(a.value);
+        final sb = _cardScore(b.key) * 10 + _freqScore(b.value);
+        if (sa != sb) return sb.compareTo(sa);
+        return b.value.compareTo(a.value);
+      });
     final bad = RegExp(
-      r'^(pf[0-9a-f]|css|style|container|wrapper|header|footer|nav|menu|btn|icon|clearfix|row|col)',
+      r'^(pf[0-9a-f]|css|style|container|wrapper|header|footer|nav|menu|btn|icon|clearfix|row|col|sr-only|tag|badge)',
       caseSensitive: false,
     );
     for (final e in cands) {
