@@ -22,6 +22,8 @@ class AutoSourceResult {
     required this.notes,
     required this.verifyOk,
     required this.verifyMessage,
+    required this.sourceUrl,
+    this.sourceName = '',
   });
 
   final AutoSourceKind kind;
@@ -29,6 +31,12 @@ class AutoSourceResult {
   final List<String> notes;
   final bool verifyOk;
   final String verifyMessage;
+
+  /// 用户输入的源网址（试跑/保存时作为 base 用）。
+  final String sourceUrl;
+
+  /// 建议的站点名（域名）。
+  final String sourceName;
 
   String get ruleJson => const JsonEncoder.withIndent('  ').convert(rule);
 
@@ -56,12 +64,18 @@ class AutoSourceAnalyzer {
       notes.add('播放锚点为通用兜底，请在规则编辑器里试跑/微调');
     }
     final (verifyOk, verifyMsg) = _verify(body, rule, kind);
+    String name = '';
+    try {
+      name = Uri.parse(url).host;
+    } catch (_) {}
     return AutoSourceResult(
       kind: kind,
       rule: rule,
       notes: notes,
       verifyOk: verifyOk,
       verifyMessage: verifyMsg,
+      sourceUrl: url,
+      sourceName: name,
     );
   }
 
