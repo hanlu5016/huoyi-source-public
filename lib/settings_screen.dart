@@ -566,7 +566,10 @@ class _SettingsScreenState extends State<SettingsScreen>
           lucide: LucideIcons.sparkles,
           title: '自动写源',
           detail: '输入网址，自动分析并生成 XBPQ 规则',
-          onTap: () => _push(AutoSourceScreen(repository: widget.repository)),
+          onTap: () => _push(AutoSourceScreen(
+            repository: widget.repository,
+            store: widget.store,
+          )),
         ),
         _SettingsItem(
           keyName: 'rule-editor-entry',
