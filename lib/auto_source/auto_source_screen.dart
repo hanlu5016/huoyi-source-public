@@ -4,6 +4,8 @@ import '../core_bridge.dart' show AppRepository;
 import '../local_store.dart';
 import '../rule_editor_screen.dart';
 import 'auto_source_v2.dart';
+import 'recorder_analyzer.dart';
+import 'recorder_screen.dart';
 import '../element_picker_screen.dart';
 
 /// 自动写源页 v2（方案B增强）：输入网址 → 深度分析（分类/详情/播放/JS）
@@ -29,6 +31,7 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
   bool _busy = false;
   bool _deep = true;
   String? _error;
+  RecordedPlan? _recordedPlan;
 
   @override
   void dispose() {
@@ -96,6 +99,59 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
     );
   }
 
+  /// 打开取流录制器：WebView 打开网址，用户点播放，抓明文 m3u8。
+  void _openRecorder() {
+    final url = _url.text.trim();
+    if (url.isEmpty) {
+      setState(() => _error = '请先输入源网址');
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => RecorderScreen(
+          url: url,
+          onFinished: (requests, mediaUrls) {
+            if (!mounted) return;
+            final plan = const RecorderAnalyzer().analyze(url, requests, mediaUrls);
+            setState(() => _recordedPlan = plan);
+          },
+        ),
+      ),
+    );
+  }
+
+  /// 把录制生成的 JS 蜘蛛脚本注册为自定义源。
+  Future<void> _registerRecordedSource() async {
+    final plan = _recordedPlan;
+    if (plan == null || plan.script.isEmpty) return;
+    setState(() => _busy = true);
+    try {
+      await widget.repository.addCustomSource(
+        name: plan.sourceName,
+        base: plan.playUrl.isNotEmpty ? plan.playUrl : _url.text.trim(),
+        rule: plan.script,
+        kind: 'js',
+      );
+      final store = widget.store;
+      if (store != null) {
+        await store.syncCustomSources(await widget.repository.customSources());
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已注册源「${plan.sourceName}」')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('注册失败：$e（可手动复制脚本导入）')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   void _openInEditor() {
     final r = _result;
     if (r == null) return;
@@ -153,6 +209,13 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
                   )
                 : const Icon(Icons.analytics_outlined),
             label: Text(_busy ? '正在深度分析…' : '分析并生成规则'),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            key: const ValueKey('auto-source-recorder-top'),
+            onPressed: _openRecorder,
+            icon: const Icon(Icons.fiber_record),
+            label: const Text('录制取流（任意网站，点播放抓真实地址）'),
           ),
           if (_error != null) ...[
             const SizedBox(height: 12),
@@ -240,12 +303,72 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
                           icon: const Icon(Icons.touch_app),
                           label: const Text('人工对照点选'),
                         ),
+                        OutlinedButton.icon(
+                          key: const ValueKey('auto-source-recorder'),
+                          onPressed: _openRecorder,
+                          icon: const Icon(Icons.fiber_record),
+                          label: const Text('录制取流'),
+                        ),
                         FilledButton.icon(
                           onPressed: _openInEditor,
                           icon: const Icon(Icons.edit),
                           label: const Text('规则编辑器/导入'),
                         ),
                       ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+          if (_recordedPlan != null) ...[
+            const SizedBox(height: 20),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(Icons.fiber_record, color: colors.primary, size: 18),
+                        const SizedBox(width: 8),
+                        const Text('录制取流结果',
+                            style: TextStyle(fontWeight: FontWeight.bold)),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    if (_recordedPlan!.playUrl.isNotEmpty)
+                      SelectableText(
+                        '播放地址：${_recordedPlan!.playUrl}',
+                        style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
+                      ),
+                    for (final n in _recordedPlan!.notes) ...[
+                      const SizedBox(height: 4),
+                      Text('· $n',
+                          style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant)),
+                    ],
+                    const SizedBox(height: 10),
+                    Text('生成的取流脚本：',
+                        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                    const SizedBox(height: 6),
+                    Container(
+                      width: double.infinity,
+                      constraints: const BoxConstraints(maxHeight: 160),
+                      padding: const EdgeInsets.all(10),
+                      color: colors.surfaceContainerHighest,
+                      child: SingleChildScrollView(
+                        child: SelectableText(
+                          _recordedPlan!.script,
+                          style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    FilledButton.icon(
+                      onPressed: _busy ? null : _registerRecordedSource,
+                      icon: const Icon(Icons.add),
+                      label: const Text('注册为源'),
                     ),
                   ],
                 ),
