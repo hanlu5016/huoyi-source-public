@@ -231,9 +231,27 @@ class AutoSourceAnalyzer {
         }
       }
       if (hrefs.length < 2) continue;
+      // 2026-12-02：标题锚点从容器块里实测——title=/alt=/文本节点，
+      // 哪个存在用哪个（短剧站常把标题放 alt，没有 title 属性）。
+      final firstBlock = RegExp('class="$cls"')
+          .allMatches(body)
+          .map((m) => body.substring(
+              m.start, (m.start + 1200).clamp(0, body.length)))
+          .first;
+      final lowerBlock = firstBlock.toLowerCase();
+      String titleAnchor;
+      if (lowerBlock.contains('title=')) {
+        titleAnchor = 'title="&&"';
+      } else if (lowerBlock.contains('alt=')) {
+        titleAnchor = 'alt="&&"';
+      } else if (lowerBlock.contains('<h3') || lowerBlock.contains('<h2')) {
+        titleAnchor = 'p:h3||p:h2';
+      } else {
+        titleAnchor = 'class="${cls}__title">&&</';
+      }
       return {
         '数组': 'class="$cls"&&</a>',
-        '标题': body.toLowerCase().contains('title=') ? 'title="&&"' : 'p:h3||p:h2',
+        '标题': titleAnchor,
         '链接': 'href="&&"',
         '图片': 'data-original="&&"||data-src="&&"||src="&&"',
         '副标题': 'class="updated">&&</div>',
