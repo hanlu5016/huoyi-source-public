@@ -2,6 +2,7 @@ library;
 
 import 'dart:convert';
 
+import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 
 import '../content_http.dart';
