@@ -27,6 +27,11 @@ class AutoSourceDetailSample {
     this.director = '',
     this.actor = '',
     this.playEntries = const [],
+    this.playArrayAnchor = '',
+    this.playLinkAnchor = '',
+    this.playTitleAnchor = '',
+    this.detailUrl = '',
+    this.embeddedPlayKeys = const [],
   });
   final String name;
   final String desc;
@@ -34,6 +39,17 @@ class AutoSourceDetailSample {
   final String director;
   final String actor;
   final List<({String title, String url})> playEntries;
+
+  /// 级联识别出的播放层锚点（用于回填规则的播放数组/链接/标题）。
+  final String playArrayAnchor;
+  final String playLinkAnchor;
+  final String playTitleAnchor;
+
+  /// 实际取到分集页的地址（级联第二级）。
+  final String detailUrl;
+
+  /// 分集页内联 JSON 里发现的播放相关字段名（如 videoSrc/epPlaySrcs）。
+  final List<String> embeddedPlayKeys;
 }
 
 class AutoSourceCategory {
@@ -169,12 +185,20 @@ class AutoSourceAnalyzerV2 {
         sample = await _sampleDetail(firstLink);
         notes.add('详情页取样：名称${sample.name.isNotEmpty ? "✓" : "×"} '
             '简介${sample.desc.isNotEmpty ? "✓" : "×"} '
-            '播放入口${sample.playEntries.length}个');
-        // 详情字段写进规则
-        if (sample.name.isNotEmpty) rule['影片名称'] = 'class="..."';
-        // 播放锚点从详情页实测推断
+            '播放入口${sample.playEntries.length}个 '
+            '分集页${sample.detailUrl.isNotEmpty ? "✓" : "×"}');
+        if (sample.embeddedPlayKeys.isNotEmpty) {
+          notes.add('播放数据字段：${sample.embeddedPlayKeys.take(6).join("/")}');
+        }
+        // 播放/详情锚点从级联取样推断；下划线开头的是提示，不写进规则
         final playHint = _inferPlayFromSample(sample);
-        rule.addAll(playHint);
+        for (final e in playHint.entries) {
+          if (e.key.startsWith('_')) {
+            notes.add(e.value);
+          } else {
+            rule.putIfAbsent(e.key, () => e.value);
+          }
+        }
       }
     }
 
@@ -522,67 +546,203 @@ class AutoSourceAnalyzerV2 {
 
   Future<AutoSourceDetailSample> _sampleDetail(String url) async {
     final body = await _fetch(url);
-    if (body == null) return const AutoSourceDetailSample();
+    if (body == null) return const AutoSourceDetailSample(detailUrl: url);
     final doc = html_parser.parse(body);
+
+    // ---- 详情字段 ----
     var name = '';
     final h1 = doc.querySelector('h1');
     if (h1 != null) name = h1.text.trim();
     if (name.isEmpty) {
+      final og = doc.querySelector('meta[property="og:title"]');
+      if (og != null) name = (og.attributes['content'] ?? '').trim();
+    }
+    if (name.isEmpty) {
+      // 内联 JSON 的 title（短剧站常放在 videoInitialData）
+      final embeddedTitle = _embeddedStringField(body, ['title', 'name', 'vod_name']);
+      if (embeddedTitle.isNotEmpty) name = embeddedTitle;
+    }
+    if (name.isEmpty) {
       final title = doc.querySelector('title');
       if (title != null) {
-        name = title.text.split(RegExp(r'[-_|]')).first.trim();
+        name = title.text.split(RegExp(r'[-_|｜]')).first.trim();
       }
     }
     var desc = '';
-    for (final sel in ['.desc', '.content', '.intro', 'meta[name=description]']) {
+    for (final sel in [
+      'meta[name=description]', 'meta[property="og:description"]',
+      '.desc', '.content', '.intro', '.description',
+    ]) {
       final el = doc.querySelector(sel);
       if (el != null) {
-        desc = (el.attributes['content'] ?? el.text ?? '').trim();
-        if (desc.isNotEmpty) break;
+        final v = (el.attributes['content'] ?? el.text ?? '').trim();
+        if (v.isNotEmpty) { desc = v; break; }
       }
+    }
+    if (desc.isEmpty) {
+      final d = _embeddedStringField(body, ['description', 'intro', 'plot']);
+      if (d.isNotEmpty) desc = d;
     }
     var cover = '';
-    for (final img in doc.querySelectorAll('img')) {
-      final src = img.attributes['data-src'] ?? img.attributes['src'] ?? '';
-      if (src.isNotEmpty && !src.contains('placeholder')) {
-        cover = _absUrl(url, src);
-        break;
+    final ogImg = doc.querySelector('meta[property="og:image"]');
+    if (ogImg != null) cover = (ogImg.attributes['content'] ?? '').trim();
+    if (cover.isEmpty) {
+      for (final img in doc.querySelectorAll('img')) {
+        final src = img.attributes['data-src'] ?? img.attributes['src'] ?? '';
+        if (src.isNotEmpty && !src.contains('placeholder')) {
+          cover = _absUrl(url, src);
+          break;
+        }
       }
     }
-    // 播放入口
+    if (cover.isEmpty) {
+      final c = _embeddedStringField(body, ['coverSrc', 'cover', 'posterSrc', 'pic']);
+      if (c.isNotEmpty) cover = c;
+    }
+
+    // ---- 播放层：级联识别分集容器 ----
     final plays = <({String title, String url})>[];
-    for (final a in doc.querySelectorAll('a[href]')) {
-      final href = a.attributes['href'] ?? '';
-      final text = a.text.trim();
-      if (href.isEmpty) continue;
-      final low = href.toLowerCase();
-      if (href.startsWith('m3u8') || href.startsWith('http') ||
-          low.contains('play') || low.contains('m3u8') ||
-          (text.contains('播放') || text.contains('第') && text.contains('集'))) {
-        if (plays.length < 30) plays.add((title: text, url: href));
+    var playArrayAnchor = '';
+    var playLinkAnchor = '';
+    var playTitleAnchor = '';
+
+    // 策略1：找重复的分集容器（如 hg-web-play__ep，含 data-ep-id）
+    final classCount = <String, int>{};
+    for (final el in doc.querySelectorAll('*')) {
+      final cls = el.attributes['class']?.trim().split(RegExp(r'\s+')).first;
+      if (cls == null || cls.isEmpty) continue;
+      classCount[cls] = (classCount[cls] ?? 0) + 1;
+    }
+    // 优先带 ep/episode/play 语义且重复≥2 的 class
+    final epCandidates = classCount.entries
+        .where((e) => e.value >= 2 &&
+            RegExp(r'(ep|episode|play|分集|集)', caseSensitive: false).hasMatch(e.key))
+        .toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    if (epCandidates.isNotEmpty) {
+      final cls = epCandidates.first.key;
+      playArrayAnchor = 'p:.$cls';
+      playLinkAnchor = 'p:.$cls a[href]';
+      playTitleAnchor = 'p:.$cls';
+      for (final el in doc.querySelectorAll('.$cls').take(50)) {
+        final href = el.attributes['href'] ??
+            el.querySelector('a[href]')?.attributes['href'] ?? '';
+        final text = el.text.trim();
+        if (href.isNotEmpty) {
+          plays.add((title: text.isEmpty ? '第${plays.length + 1}集' : text,
+              url: _absUrl(url, href)));
+        }
       }
     }
+
+    // 策略2：兜底——按链接形态找播放入口
+    if (plays.isEmpty) {
+      for (final a in doc.querySelectorAll('a[href]')) {
+        final href = a.attributes['href'] ?? '';
+        final text = a.text.trim();
+        if (href.isEmpty) continue;
+        final low = href.toLowerCase();
+        if (href.startsWith('m3u8') || low.contains('m3u8') ||
+            low.contains('/ep-') || low.contains('/play/') ||
+            (text.contains('播放') || (text.contains('第') && text.contains('集')))) {
+          if (plays.length < 50) plays.add((title: text, url: _absUrl(url, href)));
+        }
+      }
+      if (plays.isNotEmpty) {
+        playArrayAnchor = 'p:a[href*="ep-"]||p:a[href*="play"]';
+        playLinkAnchor = 'p:a[href]';
+        playTitleAnchor = 'p:a';
+      }
+    }
+
+    // ---- 级联第二级：进分集页找内联播放数据 ----
+    final embeddedKeys = <String>[];
+    if (plays.isNotEmpty) {
+      final epBody = await _fetch(plays.first.url);
+      if (epBody != null) {
+        final playKeys = [
+          'videoSrc', 'videoApi', 'epPlaySrcs', 'm3u8', 'playUrl',
+          'videoKey', 'videoIv', 'cdnAuthKey', 'cdnAuthValue', 'videoSrcHevc',
+        ];
+        for (final k in playKeys) {
+          if (epBody.contains(k)) embeddedKeys.add(k);
+        }
+        // 若分集页内联 JSON 有非空 videoSrc/m3u8，直接用静态锚点
+        final src = _embeddedStringField(epBody, ['videoSrc', 'playUrl', 'm3u8']);
+        if (src.isNotEmpty) {
+          playLinkAnchor = 'j:videoSrc||j:playUrl||j:m3u8';
+        }
+      }
+    }
+
     return AutoSourceDetailSample(
       name: name,
       desc: desc,
       cover: cover,
       playEntries: plays,
+      playArrayAnchor: playArrayAnchor,
+      playLinkAnchor: playLinkAnchor,
+      playTitleAnchor: playTitleAnchor,
+      detailUrl: url,
+      embeddedPlayKeys: embeddedKeys,
     );
+  }
+
+  /// 从页面内联 JSON（script id=xxx 或 window 变量）里取字符串字段。
+  String _embeddedStringField(String body, List<String> keys) {
+    // 先找 <script id="..."> 里的 JSON
+    final scriptJsons = RegExp(r'<script[^>]*>(.*?)</script>', dotAll: true)
+        .allMatches(body)
+        .map((m) => m.group(1)!)
+        .where((s) => s.trimLeft().startsWith('{'))
+        .toList();
+    for (final s in scriptJsons) {
+      Object? o;
+      try { o = jsonDecode(s); } catch (_) { continue; }
+      if (o is! Map) continue;
+      for (final k in keys) {
+        final v = o[k];
+        if (v is String && v.isNotEmpty) return v;
+      }
+    }
+    return '';
   }
 
   Map<String, String> _inferPlayFromSample(AutoSourceDetailSample s) {
     final out = <String, String>{};
+    // 级联识别出的播放层锚点（优先用）
+    if (s.playArrayAnchor.isNotEmpty) out['播放数组'] = s.playArrayAnchor;
+    if (s.playLinkAnchor.isNotEmpty) out['播放链接'] = s.playLinkAnchor;
+    if (s.playTitleAnchor.isNotEmpty) out['播放标题'] = s.playTitleAnchor;
     if (s.playEntries.isEmpty) return out;
-    // 从播放入口 URL 形态推断锚点
+    // 从播放入口 URL 形态兜底
     final first = s.playEntries.first.url;
     if (first.contains('m3u8')) {
-      out['播放链接'] = r'$&&'; // 直接是 m3u8
-    } else if (first.contains('href=')) {
-      out['播放链接'] = 'href="&&"';
+      out.putIfAbsent('播放链接', () => r'$&&');
+      out['播放列表'] = '#';
+    } else if (out['播放链接'] == null || out['播放链接']!.isEmpty) {
+      // 分集链接（非 m3u8）：App 详情页可二次解析
+      out.putIfAbsent('播放链接', () => 'p:a[href]');
+      out.putIfAbsent('播放列表', () => '#');
+      out.putIfAbsent('播放标题', () => 'p:a');
     }
-    if (s.name.isNotEmpty) out['影片名称'] = 'p:h1';
-    if (s.desc.isNotEmpty) out['简介'] = 'p:.desc||p:.content';
-    if (s.cover.isNotEmpty) out['封面'] = 'p:img[data-src]||p:img[src]';
+    // 详情元数据锚点
+    if (s.name.isNotEmpty) {
+      out.putIfAbsent('影片名称', () => 'p:h1||j:title');
+    }
+    if (s.desc.isNotEmpty) {
+      out.putIfAbsent('简介', () => 'p:.desc||p:.content||j:description');
+    }
+    if (s.cover.isNotEmpty) {
+      out.putIfAbsent('封面', () => 'p:img[data-src]||p:img[src]||j:coverSrc');
+    }
+    // 动态加密播放站提示：发现鉴权字段但播放源为空 → 静态取不到 m3u8
+    if (s.embeddedPlayKeys.contains('cdnAuthKey') ||
+        s.embeddedPlayKeys.contains('videoKey')) {
+      out['_动态播放提示'] =
+          '该站播放地址由 JS 运行时调 API+解密生成，XBPQ 静态规则取不到 m3u8；'
+          '播放锚点已填分集链接，交给 App 二次解析/嗅探';
+    }
     return out;
   }
 
