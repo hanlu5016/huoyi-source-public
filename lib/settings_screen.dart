@@ -42,6 +42,7 @@ import 'sources_screen.dart';
 import 'widgets.dart';
 import 'resource_settings_screen.dart';
 import 'viewing_experience_screen.dart';
+import 'auto_source/auto_source_screen.dart';
 import 'rule_editor_screen.dart';
 import 'theme_settings_screen.dart';
 import 'hongguo_device_screen.dart';
@@ -558,6 +559,14 @@ class _SettingsScreenState extends State<SettingsScreen>
           title: '清空健康记录',
           detail: '删除已学习的站点成败记录，全部站回到未知',
           onTap: () => store.clearSiteHealth(),
+        ),
+        _SettingsItem(
+          keyName: 'auto-source-entry',
+          icon: Icons.auto_fix_high_rounded,
+          lucide: LucideIcons.sparkles,
+          title: '自动写源',
+          detail: '输入网址，自动分析并生成 XBPQ 规则',
+          onTap: () => _push(AutoSourceScreen(repository: widget.repository)),
         ),
         _SettingsItem(
           keyName: 'rule-editor-entry',
