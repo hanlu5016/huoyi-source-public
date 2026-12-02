@@ -214,7 +214,7 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
           OutlinedButton.icon(
             key: const ValueKey('auto-source-recorder-top'),
             onPressed: _openRecorder,
-            icon: const Icon(Icons.fiber_record),
+            icon: const Icon(Icons.videocam),
             label: const Text('录制取流（任意网站，点播放抓真实地址）'),
           ),
           if (_error != null) ...[
@@ -306,7 +306,7 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
                         OutlinedButton.icon(
                           key: const ValueKey('auto-source-recorder'),
                           onPressed: _openRecorder,
-                          icon: const Icon(Icons.fiber_record),
+                          icon: const Icon(Icons.videocam),
                           label: const Text('录制取流'),
                         ),
                         FilledButton.icon(
@@ -331,7 +331,7 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
                   children: [
                     Row(
                       children: [
-                        Icon(Icons.fiber_record, color: colors.primary, size: 18),
+                        Icon(Icons.videocam, color: colors.primary, size: 18),
                         const SizedBox(width: 8),
                         const Text('录制取流结果',
                             style: TextStyle(fontWeight: FontWeight.bold)),
