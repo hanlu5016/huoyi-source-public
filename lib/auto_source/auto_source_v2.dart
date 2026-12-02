@@ -104,7 +104,14 @@ class AutoSourceAnalyzerV2 {
         ? AutoSourceKindV2.jsEmbedded
         : _classify(body);
     final notes = <String>['分析模式：${_kindLabel(kind)}'];
-    final rule = <String, String>{'主页url': _baseOf(url)};
+    // 2026-12-02 修复：分类url 必须有兜底（用户输入的网址那个页面
+    // 就是列表页），否则试跑报「规则缺少分类url」。MacCMS/分类识别
+    // 到更准的地址时下面再覆盖。
+    final rule = <String, String>{
+      '主页url': _baseOf(url),
+      '分类': r'全部$1',
+      '分类url': url,
+    };
 
     // 2. 分类 + 列表（HTML/JS 站）
     final categories = _extractCategories(body, url);
@@ -119,14 +126,19 @@ class AutoSourceAnalyzerV2 {
     // 3. 列表锚点
     String listPattern = '';
     int listCount = 0;
+    // 嵌入数据只有在真的抽到"列表数组"时才用（JSON-LD 元数据
+    // 会被 _inferEmbeddedList 过滤掉，此时回退 HTML 分析）。
+    var embeddedPath = '';
+    var embeddedCount = 0;
     if (embedded.isNotEmpty) {
       final (path, n) = _inferEmbeddedList(embedded);
-      if (path.isNotEmpty) {
-        listPattern = path;
-        listCount = n;
-        // 嵌入数据用 j: 路径，找到数组就把它设为 数组
-        rule['数组'] = path;
-      }
+      embeddedPath = path;
+      embeddedCount = n;
+    }
+    if (embeddedPath.isNotEmpty) {
+      listPattern = embeddedPath;
+      listCount = embeddedCount;
+      rule['数组'] = embeddedPath;
     } else if (kind == AutoSourceKindV2.jsonApi) {
       final inf = _inferJson(body);
       rule.addAll(inf);
@@ -271,11 +283,49 @@ class AutoSourceAnalyzerV2 {
   }
 
   (String, int) _inferEmbeddedList(List<(String, Object)> embedded) {
-    for (final (_, obj) in embedded) {
+    for (final (key, obj) in embedded) {
       final path = _findArrayPath(obj, '', 0);
-      if (path.$1.isNotEmpty) return path;
+      if (path.$1.isEmpty) continue;
+      // 2026-12-02 修复：JSON-LD 的 @graph 是结构化元数据（6 项、
+      // 元素是 @type/name/url 的字典），不是视频列表。必须验证
+      // 数组元素像"列表卡片"才采用，否则回退 HTML 分析。
+      final item = _arrayFirstItem(obj, path.$1);
+      if (item == null) continue;
+      if (!_looksLikeListItem(item, key)) continue;
+      return path;
     }
     return ('', 0);
+  }
+
+  /// 按 j: 路径取数组第一个元素。
+  Object? _arrayFirstItem(Object root, String path) {
+    Object? cur = root;
+    for (final seg in path.replaceFirst('j:', '').split('.')) {
+      if (cur is Map) cur = cur[seg];
+      else if (cur is List && RegExp(r'^\d+$').hasMatch(seg)) {
+        final i = int.parse(seg);
+        cur = i < cur.length ? cur[i] : null;
+      } else return null;
+    }
+    if (cur is List && cur.isNotEmpty) return cur.first;
+    return null;
+  }
+
+  /// 元素是否像"列表卡片"：Map 且含标题/链接/图片类字段，或纯字符串数组。
+  bool _looksLikeListItem(Object item, String sourceKey) {
+    if (item is String) return item.length > 2;
+    if (item is! Map) return false;
+    // JSON-LD 元数据特征：@type + @id，没有视频列表字段
+    if (item.containsKey('@type') && !item.containsKey('video') &&
+        !item.containsKey('vod_name') && !item.containsKey('title')) {
+      return false;
+    }
+    final keys = item.keys.map((k) => k.toString().toLowerCase()).toSet();
+    final good = {
+      'title', 'name', 'vod_name', 'text', 'video', 'url', 'link', 'href',
+      'cover', 'image', 'pic', 'poster', 'id', 'vod_id', 'thumb',
+    };
+    return keys.intersection(good).length >= 2;
   }
 
   (String, int) _findArrayPath(Object obj, String prefix, int depth) {
