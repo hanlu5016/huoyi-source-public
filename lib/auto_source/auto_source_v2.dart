@@ -119,8 +119,17 @@ class AutoSourceAnalyzerV2 {
       notes.add('识别到 ${categories.length} 个分类');
       rule['分类'] = categories
           .take(20)
-          .map((c) => '${c.name}\$${c.url.contains('{cateId}') ? '{cateId}' : c.url}')
+          .map((c) => '${c.name}\$${c.url}')
           .join('#');
+      // 静态路径式分类：分类url = 站根/{cateId}/{catePg}/。
+      // 仅当所有分类 ID 都是纯路径段（不含 ? 或 =）时才这么写，
+      // 否则保留上方兜底（用户输入的网址）。
+      final allPurePaths = categories
+          .take(20)
+          .every((c) => !c.url.contains('?') && !c.url.contains('='));
+      if (allPurePaths) {
+        rule['分类url'] = '${_baseOf(url)}{cateId}/{catePg}/';
+      }
     }
 
     // 3. 列表锚点
@@ -348,23 +357,56 @@ class AutoSourceAnalyzerV2 {
     final doc = html_parser.parse(body);
     final out = <AutoSourceCategory>[];
     final seen = <String>{};
-    for (final a in doc.querySelectorAll('a[href]')) {
-      final text = a.text.trim();
-      final href = a.attributes['href'] ?? '';
-      if (text.isEmpty || text.length > 10 || href.isEmpty) continue;
-      if (!RegExp(r'[\u4e00-\u9fa5A-Za-z]').hasMatch(text)) continue;
-      // 分类链接特征：含 type/category/list/class/cate 等
-      final low = href.toLowerCase();
-      if (!low.contains('type') &&
-          !low.contains('cate') &&
-          !low.contains('list') &&
-          !low.contains('class') &&
-          !low.contains('/v/') &&
-          !low.contains('/topic/')) continue;
-      if (seen.contains(text)) continue;
-      seen.add(text);
-      out.add(AutoSourceCategory(name: text, url: href));
-      if (out.length >= 30) break;
+    // 2026-12-02 改进：兼容两类分类链接——
+    // ① MacCMS 式（含 type/cate/list/class 关键词）；
+    // ② 静态路径式（/ai-duanju/、/original/ 这种纯一级路径），
+    //    这类是短剧站的常见形态，旧逻辑会整漏。
+    // 非内容页排除表（导航里的固定页，不是视频分类）。
+    final exclude = [
+      '首页', '博客', '下载', 'app', '客户端', '关于', '隐私', '协议',
+      '联系我们', '帮助', '常见问题', '登录', '注册', '个人中心', '会员',
+      '最新网址', '官方域名', '账号说明', '使用协议', '移除', 'content',
+      '更多', '查看全部', '返回', '上一页', '下一页', '专题',
+    ];
+    bool isExcluded(String text) {
+      final t = text.toLowerCase();
+      return exclude.any((k) => t.contains(k.toLowerCase()));
+    }
+
+    // 先扫导航区（nav/header 优先，命中率高）
+    final scopes = <Object>[
+      ...doc.querySelectorAll('nav'),
+      ...doc.querySelectorAll('header'),
+      doc,
+    ];
+    for (final scope in scopes) {
+      final anchors = scope is dom.Element
+          ? scope.querySelectorAll('a[href]')
+          : doc.querySelectorAll('a[href]');
+      for (final a in anchors) {
+        final text = a.text.trim();
+        final href = a.attributes['href'] ?? '';
+        if (text.isEmpty || text.length > 10 || href.isEmpty) continue;
+        if (isExcluded(text)) continue;
+        if (!RegExp(r'[\u4e00-\u9fa5]').hasMatch(text)) continue;
+        final low = href.toLowerCase();
+        if (low.startsWith('http') && !low.contains(Uri.parse(url).host)) continue;
+        // 纯一级路径：/xxx/ 或 /xxx（单段），排除多级/锚点/查询
+        final segs = href.split('?').first.split('#').first
+            .split('/').where((s) => s.isNotEmpty).toList();
+        final purePath = segs.length == 1;
+        final maccms = low.contains('type') || low.contains('cate') ||
+            low.contains('list') || low.contains('class') ||
+            low.contains('/v/');
+        if (!purePath && !maccms) continue;
+        final id = segs.isNotEmpty ? segs.first : '';
+        if (id.isEmpty || seen.contains(id)) continue;
+        seen.add(id);
+        // url 存真实路径 ID（如 ai-duanju / 2），供规则拼 分类映射
+        out.add(AutoSourceCategory(name: text, url: id));
+        if (out.length >= 20) break;
+      }
+      if (out.length >= 20) break;
     }
     return out;
   }
