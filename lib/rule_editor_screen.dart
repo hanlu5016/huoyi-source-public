@@ -1,18 +1,29 @@
 import 'package:flutter/material.dart';
 
 import 'core_bridge.dart';
+import 'local_store.dart';
 
 class RuleEditorScreen extends StatefulWidget {
   const RuleEditorScreen({
     super.key,
     required this.repository,
+    this.store,
     this.initialRule,
+    this.initialBase,
+    this.initialName,
   });
 
   final AppRepository repository;
 
+  /// 2026-12-02：保存为站点后同步 UI 缓存（不传也能保存，仅少一次即时刷新）。
+  final LocalStore? store;
+
   /// 2026-12-02：自动写源生成的规则 JSON，传入后预填到规则输入框。
   final String? initialRule;
+
+  /// 自动写源分析的源网址/建议名，预填到 base/name（试跑要用正确域名）。
+  final String? initialBase;
+  final String? initialName;
 
   @override
   State<RuleEditorScreen> createState() => _RuleEditorScreenState();
@@ -35,6 +46,10 @@ class _RuleEditorScreenState extends State<RuleEditorScreen> {
     if (initial != null && initial.isNotEmpty) {
       _rule.text = initial;
     }
+    final base = widget.initialBase;
+    if (base != null && base.isNotEmpty) _base.text = base;
+    final name = widget.initialName;
+    if (name != null && name.isNotEmpty) _name.text = name;
   }
 
   @override
@@ -97,6 +112,41 @@ class _RuleEditorScreenState extends State<RuleEditorScreen> {
     }
   }
 
+  /// 2026-12-02：把规则保存为站点（自动写源闭环的最后一步）。
+  Future<void> _saveAsSite() async {
+    final name = _name.text.trim();
+    final base = _base.text.trim();
+    final rule = _rule.text.trim();
+    if (name.isEmpty || rule.isEmpty) {
+      setState(() => _result = '请先填写名称与规则 JSON');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _result = null;
+    });
+    try {
+      await widget.repository.addCustomSource(
+        name: name,
+        base: base,
+        rule: rule,
+        kind: _kind,
+      );
+      // 同步 App 侧站点缓存（不传 store 时跳过，重启也会从核心重载）
+      final store = widget.store;
+      if (store != null) {
+        await store.syncCustomSources(await widget.repository.customSources());
+      }
+      if (mounted) {
+        setState(() => _result = '已保存为站点「$name」，可在站点列表启用');
+      }
+    } catch (error) {
+      if (mounted) setState(() => _result = '保存失败：$error');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -150,6 +200,11 @@ class _RuleEditorScreenState extends State<RuleEditorScreen> {
                 onPressed: _busy ? null : _runPreview,
                 icon: const Icon(Icons.play_arrow_rounded),
                 label: const Text('本地试跑'),
+              ),
+              FilledButton.icon(
+                onPressed: _busy ? null : _saveAsSite,
+                icon: const Icon(Icons.save_rounded),
+                label: const Text('保存为站点'),
               ),
             ],
           ),
