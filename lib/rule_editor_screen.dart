@@ -3,9 +3,16 @@ import 'package:flutter/material.dart';
 import 'core_bridge.dart';
 
 class RuleEditorScreen extends StatefulWidget {
-  const RuleEditorScreen({super.key, required this.repository});
+  const RuleEditorScreen({
+    super.key,
+    required this.repository,
+    this.initialRule,
+  });
 
   final AppRepository repository;
+
+  /// 2026-12-02：自动写源生成的规则 JSON，传入后预填到规则输入框。
+  final String? initialRule;
 
   @override
   State<RuleEditorScreen> createState() => _RuleEditorScreenState();
@@ -19,6 +26,16 @@ class _RuleEditorScreenState extends State<RuleEditorScreen> {
   bool _busy = false;
   String? _result;
   List<Map<String, String>> _preview = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    // 自动写源生成的规则预填到输入框（用户可继续微调再试跑/导入）。
+    final initial = widget.initialRule;
+    if (initial != null && initial.isNotEmpty) {
+      _rule.text = initial;
+    }
+  }
 
   @override
   void dispose() {
