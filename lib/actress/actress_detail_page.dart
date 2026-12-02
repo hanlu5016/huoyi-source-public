@@ -780,6 +780,17 @@ class _ActressDetailPageState extends State<ActressDetailPage> {
       onSettled: () {
         if (!raceSettled.isCompleted) raceSettled.complete();
       },
+      // 2026-12-02：四路竞速的检测进度可见——每路返回就显示
+      // "正在检测源 done/total：站名"，含片库源。
+      onProgress: (done, total, label) {
+        if (!mounted) return;
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(
+            content: Text('正在检测源 $done/$total：$label'),
+            duration: const Duration(seconds: 2),
+          ),
+        );
+      },
     );
     unawaited(
       raceFuture.then((winner) {
@@ -1012,9 +1023,22 @@ class _ActressDetailPageState extends State<ActressDetailPage> {
     required int playGeneration,
     required List<DramaDetail> verifiedLines,
     void Function()? onSettled,
+    void Function(int done, int total, String source)? onProgress,
   }) async {
     final winner = Completer<DramaDetail?>();
-    // 路数：库 + who's(MissAV) + 115 共 3，Dart 直连源
+    // 2026-12-02：片库源（已登录网盘 cloud:*）也纳入竞速候选。
+    // 115 走专用网关，夸克/百度/阿里走 catalog+resolve。
+    var cloudProviders = <String>[];
+    try {
+      cloudProviders = widget.store.visibleSources
+          .map((s) => s.id)
+          .where((id) => id.startsWith('cloud:'))
+          .toList();
+    } catch (_) {}
+    final totalSources =
+        4 + kActressLineSources.length + kActressPyRaceSourceIds.length;
+    var doneSources = 0;
+    // 路数：库 + who's(MissAV) + 115 + 片库源，Dart 直连源
     // （123AV/PH/AV01/Jable）按 kActressLineSources，py 复
     // 用源另加 AVDB/JavMenu/MemoJav/MJV 四路（见
     // kActressPyRaceSourceIds；MissAV 已在 who's 路里，
@@ -1022,7 +1046,8 @@ class _ActressDetailPageState extends State<ActressDetailPage> {
     var pending =
         3 +
         kActressLineSources.length +
-        kActressPyRaceSourceIds.length;
+        kActressPyRaceSourceIds.length +
+        cloudProviders.length;
     DramaDetail? held;
     var windowOpen = true;
     final windowTimer = Timer(const Duration(seconds: 2), () {
@@ -1031,7 +1056,7 @@ class _ActressDetailPageState extends State<ActressDetailPage> {
         winner.complete(held);
       }
     });
-    void offer(DramaDetail? d, {bool isPan115 = false}) {
+    void offer(DramaDetail? d, {bool isPan115 = false, String label = ''}) {
       if (d != null) {
         verifiedLines.add(d);
         if (!winner.isCompleted) {
@@ -1041,6 +1066,11 @@ class _ActressDetailPageState extends State<ActressDetailPage> {
             held ??= d;
           }
         }
+      }
+      doneSources++;
+      // 2026-12-02：换源过程可见——每路返回就报进度（含片库源）。
+      if (onProgress != null) {
+        onProgress(doneSources, totalSources, label);
       }
       pending--;
       if (pending == 0) {
@@ -1055,7 +1085,7 @@ class _ActressDetailPageState extends State<ActressDetailPage> {
         dbRows: dbRows,
         cancel: cancel,
         playGeneration: playGeneration,
-      ).then(offer, onError: (_) => offer(null)),
+      ).then((d) => offer(d, label: '数据库地址'), onError: (_) => offer(null, label: '数据库地址')),
     );
     unawaited(
       _raceMissav(
@@ -1063,7 +1093,7 @@ class _ActressDetailPageState extends State<ActressDetailPage> {
         title: title,
         cancel: cancel,
         playGeneration: playGeneration,
-      ).then(offer, onError: (_) => offer(null)),
+      ).then((d) => offer(d, label: 'MissAV'), onError: (_) => offer(null, label: 'MissAV')),
     );
     unawaited(
       _racePan115(
@@ -1071,8 +1101,19 @@ class _ActressDetailPageState extends State<ActressDetailPage> {
         title: title,
         cancel: cancel,
         playGeneration: playGeneration,
-      ).then((d) => offer(d, isPan115: true), onError: (_) => offer(null)),
+      ).then((d) => offer(d, isPan115: true, label: '115网盘'), onError: (_) => offer(null, label: '115网盘')),
     );
+    // 2026-12-02：通用片库源（已登录网盘）竞速。
+    for (final cloudId in cloudProviders) {
+      unawaited(
+        _raceCloudSource(
+          sourceId: cloudId,
+          code: code,
+          cancel: cancel,
+          playGeneration: playGeneration,
+        ).then((d) => offer(d, label: cloudId), onError: (_) => offer(null, label: cloudId)),
+      );
+    }
     for (final source in kActressLineSources) {
       unawaited(
         _raceOnlineSource(
@@ -1080,7 +1121,7 @@ class _ActressDetailPageState extends State<ActressDetailPage> {
           code: code,
           cancel: cancel,
           playGeneration: playGeneration,
-        ).then(offer, onError: (_) => offer(null)),
+        ).then((d) => offer(d, label: source.id), onError: (_) => offer(null, label: source.id)),
       );
     }
     for (final sourceId in kActressPyRaceSourceIds) {
@@ -1090,10 +1131,46 @@ class _ActressDetailPageState extends State<ActressDetailPage> {
           code: code,
           cancel: cancel,
           playGeneration: playGeneration,
-        ).then(offer, onError: (_) => offer(null)),
+        ).then((d) => offer(d, label: sourceId), onError: (_) => offer(null, label: sourceId)),
       );
     }
     return winner.future;
+  }
+
+  /// 2026-12-02 通用片库源竞速：对已登录网盘（cloud:*）按番号
+  /// 搜索文件 → repository.resolve 取直链 → 验活。115 有专用
+  /// 网关 [_racePan115]，这里覆盖夸克/百度/阿里。
+  Future<DramaDetail?> _raceCloudSource({
+    required String sourceId,
+    required String code,
+    required Completer<void> cancel,
+    required int playGeneration,
+  }) async {
+    if (code.trim().isEmpty) return null;
+    if (sourceId == 'cloud:pan115') return null; // 115 走专用路
+    try {
+      final page = await widget.repository.catalog(
+        sourceId,
+        page: 1,
+        query: code,
+        category: '',
+      ).timeout(const Duration(seconds: 20));
+      if (cancel.isCompleted || playGeneration != _playGeneration) return null;
+      for (final drama in page.items.take(3)) {
+        if (drama.episodes <= 0) continue;
+        final detail = await widget.repository.detail(drama);
+        if (detail.episodes.isEmpty) continue;
+        final plan = await widget.repository
+            .resolve(detail.drama, detail.episodes.first)
+            .timeout(const Duration(seconds: 10));
+        if (cancel.isCompleted || playGeneration != _playGeneration) return null;
+        if (plan.needsParse) continue;
+        final uri = Uri.tryParse(plan.url.trim());
+        if (uri == null || !(uri.scheme == 'http' || uri.scheme == 'https')) continue;
+        return detail;
+      }
+    } catch (_) {}
+    return null;
   }
 
   /// py 复用路（2026-11-26 六源扩线）：AVDB / JavMenu /
