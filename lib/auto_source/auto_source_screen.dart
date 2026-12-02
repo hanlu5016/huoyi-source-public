@@ -3,16 +3,18 @@ import 'package:flutter/material.dart';
 import '../core_bridge.dart' show AppRepository;
 import '../local_store.dart';
 import '../rule_editor_screen.dart';
-import 'auto_source.dart';
+import 'auto_source_v2.dart';
+import 'element_picker_screen.dart';
 
-/// 自动写源页（方案B）：输入网址 → 自动分析 → 生成 XBPQ 规则 →
-/// 预览 → 跳规则编辑器试跑/导入。
+/// 自动写源页 v2（方案B增强）：输入网址 → 深度分析（分类/详情/播放/JS）
+/// → 预览 → 人工对照微调 → 规则编辑器试跑/导入。
 class AutoSourceScreen extends StatefulWidget {
   const AutoSourceScreen({
     super.key,
     required this.repository,
     this.store,
   });
+
   final AppRepository repository;
   final LocalStore? store;
 
@@ -22,9 +24,10 @@ class AutoSourceScreen extends StatefulWidget {
 
 class _AutoSourceScreenState extends State<AutoSourceScreen> {
   final _url = TextEditingController();
-  final _analyzer = AutoSourceAnalyzer();
-  AutoSourceResult? _result;
+  final _analyzer = AutoSourceAnalyzerV2();
+  AutoSourceResultV2? _result;
   bool _busy = false;
+  bool _deep = true;
   String? _error;
 
   @override
@@ -49,7 +52,7 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
       _result = null;
     });
     try {
-      final r = await _analyzer.analyze(url);
+      final r = await _analyzer.analyze(url, deep: _deep);
       if (mounted) setState(() => _result = r);
     } catch (e) {
       if (mounted) setState(() => _error = '分析失败：$e');
@@ -58,9 +61,44 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
     }
   }
 
+  /// 人工对照：WebView 打开网页，点选元素生成锚点并回填规则。
+  void _openPicker() {
+    final r = _result;
+    final url = _url.text.trim();
+    if (r == null || url.isEmpty) return;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ElementPickerScreen(
+          url: url,
+          onPicked: (role, anchor) {
+            if (!mounted) return;
+            setState(() {
+              final rule = Map<String, String>.from(r.rule);
+              rule[role] = anchor;
+              // 重建 result 带更新后的规则
+              _result = AutoSourceResultV2(
+                kind: r.kind,
+                rule: rule,
+                notes: [...r.notes, '人工对照已设置「$role」=$anchor'],
+                verifyOk: r.verifyOk,
+                verifyMessage: r.verifyMessage,
+                sourceUrl: r.sourceUrl,
+                sourceName: r.sourceName,
+                categories: r.categories,
+                detailSample: r.detailSample,
+                embeddedKeys: r.embeddedKeys,
+                listCount: r.listCount,
+              );
+            });
+          },
+        ),
+      ),
+    );
+  }
+
   void _openInEditor() {
     final r = _result;
-    if (r == null || !r.verifyOk) return;
+    if (r == null) return;
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => RuleEditorScreen(
@@ -83,8 +121,8 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
         padding: const EdgeInsets.all(16),
         children: [
           Text(
-            '输入一个源网址，自动分析页面结构并生成 XBPQ 规则；'
-            '生成后可跳到规则编辑器试跑、微调并导入为站点。',
+            '输入源网址，自动分析分类/列表/详情/播放结构并生成 XBPQ 规则；'
+            '识别不准时可用「人工对照」在网页上直接点选元素。',
             style: TextStyle(color: colors.onSurfaceVariant, fontSize: 13),
           ),
           const SizedBox(height: 16),
@@ -97,7 +135,14 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
               border: OutlineInputBorder(),
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 8),
+          SwitchListTile(
+            title: const Text('深度分析（进详情页取样）'),
+            value: _deep,
+            onChanged: (v) => setState(() => _deep = v),
+            dense: true,
+          ),
+          const SizedBox(height: 8),
           FilledButton.icon(
             onPressed: _busy ? null : _analyze,
             icon: _busy
@@ -106,8 +151,8 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
                     height: 16,
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
-                : const Icon(Icons.auto_fix_high),
-            label: Text(_busy ? '正在分析…' : '分析并生成规则'),
+                : const Icon(Icons.analytics_outlined),
+            label: Text(_busy ? '正在深度分析…' : '分析并生成规则'),
           ),
           if (_error != null) ...[
             const SizedBox(height: 12),
@@ -130,7 +175,7 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
                         ),
                         const SizedBox(width: 8),
                         Text(
-                          '判型：${_result!.kindLabel}',
+                          '判型：${_result!.kindLabel} · 列表 ${_result!.listCount} 条',
                           style: const TextStyle(fontWeight: FontWeight.bold),
                         ),
                       ],
@@ -145,7 +190,28 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
                     ),
                     for (final n in _result!.notes) ...[
                       const SizedBox(height: 4),
-                      Text('· $n', style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant)),
+                      Text('· $n',
+                          style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant)),
+                    ],
+                    if (_result!.categories.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      Text('识别到的分类：',
+                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                      const SizedBox(height: 4),
+                      Wrap(
+                        spacing: 6,
+                        children: [
+                          for (final c in _result!.categories.take(15))
+                            Chip(label: Text(c.name), visualDensity: VisualDensity.compact),
+                        ],
+                      ),
+                    ],
+                    if (_result!.detailSample.name.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      Text('详情取样：${_result!.detailSample.name}',
+                          style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant)),
+                      Text('播放入口 ${_result!.detailSample.playEntries.length} 个',
+                          style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant)),
                     ],
                     const SizedBox(height: 12),
                     Text('生成的 XBPQ 规则：',
@@ -153,20 +219,34 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
                     const SizedBox(height: 6),
                     Container(
                       width: double.infinity,
+                      constraints: const BoxConstraints(maxHeight: 200),
                       padding: const EdgeInsets.all(10),
                       color: colors.surfaceContainerHighest,
-                      child: SelectableText(
-                        _result!.ruleJson,
-                        style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
+                      child: SingleChildScrollView(
+                        child: SelectableText(
+                          _result!.ruleJson,
+                          style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
+                        ),
                       ),
                     ),
                     const SizedBox(height: 12),
-                    if (_result!.verifyOk)
-                      FilledButton.icon(
-                        onPressed: _openInEditor,
-                        icon: const Icon(Icons.edit),
-                        label: const Text('在规则编辑器中试跑/导入'),
-                      ),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 8,
+                      children: [
+                        OutlinedButton.icon(
+                          key: const ValueKey('auto-source-picker'),
+                          onPressed: _openPicker,
+                          icon: const Icon(Icons.touch_app),
+                          label: const Text('人工对照点选'),
+                        ),
+                        FilledButton.icon(
+                          onPressed: _openInEditor,
+                          icon: const Icon(Icons.edit),
+                          label: const Text('规则编辑器/导入'),
+                        ),
+                      ],
+                    ),
                   ],
                 ),
               ),
