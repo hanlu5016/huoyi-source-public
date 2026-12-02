@@ -1,14 +1,20 @@
 import 'package:flutter/material.dart';
 
 import '../core_bridge.dart' show AppRepository;
+import '../local_store.dart';
 import '../rule_editor_screen.dart';
 import 'auto_source.dart';
 
 /// 自动写源页（方案B）：输入网址 → 自动分析 → 生成 XBPQ 规则 →
 /// 预览 → 跳规则编辑器试跑/导入。
 class AutoSourceScreen extends StatefulWidget {
-  const AutoSourceScreen({super.key, required this.repository});
+  const AutoSourceScreen({
+    super.key,
+    required this.repository,
+    this.store,
+  });
   final AppRepository repository;
+  final LocalStore? store;
 
   @override
   State<AutoSourceScreen> createState() => _AutoSourceScreenState();
@@ -59,7 +65,10 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
       MaterialPageRoute<void>(
         builder: (_) => RuleEditorScreen(
           repository: widget.repository,
+          store: widget.store,
           initialRule: r.ruleJson,
+          initialBase: r.sourceUrl,
+          initialName: r.sourceName,
         ),
       ),
     );
