@@ -1,0 +1,235 @@
+import 'dart:convert';
+
+import 'package:html/parser.dart' as html_parser;
+
+import '../content_http.dart';
+
+/// 自动写源分析器（2026-12-02，方案B）。
+///
+/// 输入一个源网址 → 抓页面 → 判型（MacCMS / JSON API / 通用 HTML /
+/// CF 挑战）→ 推断列表锚点 → 生成 XBPQ 规则 JSON → 粗验。
+/// 逻辑对齐独立工具 auto-source/auto_source.py。
+///
+/// 生成的是项目原生 XBPQ 规则（native/core/provider_xbpq.go 可解析），
+/// 交给 RuleEditorScreen 预览/试跑/导入。
+library;
+
+enum AutoSourceKind { maccms, json, html, blocked }
+
+class AutoSourceResult {
+  const AutoSourceResult({
+    required this.kind,
+    required this.rule,
+    required this.notes,
+    required this.verifyOk,
+    required this.verifyMessage,
+  });
+
+  final AutoSourceKind kind;
+  final Map<String, String> rule;
+  final List<String> notes;
+  final bool verifyOk;
+  final String verifyMessage;
+
+  String get ruleJson => const JsonEncoder.withIndent('  ').convert(rule);
+
+  String get kindLabel => switch (kind) {
+    AutoSourceKind.maccms => 'MacCMS 苹果CMS',
+    AutoSourceKind.json => 'JSON API',
+    AutoSourceKind.html => '通用 HTML',
+    AutoSourceKind.blocked => 'Cloudflare/403 挑战',
+  };
+}
+
+class AutoSourceAnalyzer {
+  AutoSourceAnalyzer({ContentHttp? http}) : _http = http ?? ContentHttp();
+  final ContentHttp _http;
+
+  /// 分析网址，生成规则。
+  Future<AutoSourceResult> analyze(String url) async {
+    final body = await _fetch(url);
+    final kind = _classify(body);
+    final rule = _buildRule(url, kind, body);
+    final notes = <String>[];
+    if (kind == AutoSourceKind.blocked) {
+      notes.add('站点返回 Cloudflare/403 挑战，本工具无法解析，需过盾/代理');
+    } else {
+      notes.add('播放锚点为通用兜底，请在规则编辑器里试跑/微调');
+    }
+    final (verifyOk, verifyMsg) = _verify(body, rule, kind);
+    return AutoSourceResult(
+      kind: kind,
+      rule: rule,
+      notes: notes,
+      verifyOk: verifyOk,
+      verifyMessage: verifyMsg,
+    );
+  }
+
+  Future<String?> _fetch(String url) async {
+    try {
+      return await _http.get(
+        url,
+        headers: const {
+          'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+              '(KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+          'Accept': 'text/html,application/json,*/*',
+        },
+        timeout: const Duration(seconds: 25),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  AutoSourceKind _classify(String? body) {
+    if (body == null || body.isEmpty) return AutoSourceKind.blocked;
+    final low = body.toLowerCase();
+    if (low.contains('cf-chl') ||
+        low.contains('challenge-platform') ||
+        low.contains('just a moment')) {
+      return AutoSourceKind.blocked;
+    }
+    final trimmed = body.trimLeft();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      return AutoSourceKind.json;
+    }
+    if (low.contains('vod-list') ||
+        low.contains('index.php/vod') ||
+        low.contains('module-item') ||
+        low.contains('myui-vodlist')) {
+      return AutoSourceKind.maccms;
+    }
+    return AutoSourceKind.html;
+  }
+
+  Map<String, String> _buildRule(String url, AutoSourceKind kind, String? body) {
+    Uri? uri;
+    try {
+      uri = Uri.parse(url);
+    } catch (_) {}
+    final base = uri != null ? '${uri.scheme}://${uri.host}/' : '$url/';
+    final rule = <String, String>{
+      '主页url': base,
+      '分类': '全部$1',
+      '分类url': '${base}vod-list-id-{cateId}-pg-{catePg}.html',
+    };
+    switch (kind) {
+      case AutoSourceKind.maccms:
+        rule.addAll({
+          '数组': '<a class="myui-vodlist__thumb"&&</a>||<div class="module-item"&&</div>',
+          '标题': 'title="&&"',
+          '图片': 'data-original="&&"||data-src="&&"',
+          '链接': 'href="&&"',
+          '副标题': 'class="pic_text text-right">&&</span>',
+        });
+        break;
+      case AutoSourceKind.json:
+        final inf = _inferJson(body ?? '');
+        if (inf.isNotEmpty) {
+          rule.addAll(inf);
+          rule['分类url'] = url;
+        }
+        break;
+      case AutoSourceKind.html:
+        final inf = _inferHtml(body ?? '');
+        rule.addAll(inf);
+        break;
+      case AutoSourceKind.blocked:
+        break;
+    }
+    // 播放字段通用兜底
+    rule.putIfAbsent('详情url', () => '${base}detail/{id}.html');
+    rule.putIfAbsent('播放数组', () => "mac_url='&&'||<li&&</li>");
+    rule.putIfAbsent('播放列表', () => '#');
+    rule.putIfAbsent('播放标题', () => '&&$');
+    rule.putIfAbsent('播放链接', () => r'$&&');
+    return rule;
+  }
+
+  /// 通用 HTML：找重复≥3次、块内含多样链接的 class 容器。
+  Map<String, String> _inferHtml(String body) {
+    final freq = <String, int>{};
+    for (final m in RegExp(r'class="([^"]{3,60})"').allMatches(body)) {
+      for (final c in m.group(1)!.split(RegExp(r'\s+'))) {
+        if (c.length > 3) freq[c] = (freq[c] ?? 0) + 1;
+      }
+    }
+    final cands = freq.entries.where((e) => e.value >= 3).toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    final bad = RegExp(
+      r'^(pf[0-9a-f]|css|style|container|wrapper|header|footer|nav|menu|btn|icon|clearfix|row|col)',
+      caseSensitive: false,
+    );
+    for (final e in cands) {
+      final cls = e.key;
+      if (bad.hasMatch(cls)) continue;
+      final hrefs = <String>{};
+      for (final m in RegExp('class="$cls"').allMatches(body)) {
+        final start = m.start;
+        final end = (start + 600).clamp(0, body.length);
+        final window = body.substring(start, end);
+        for (final h in RegExp(r'href=["\']([^"\']+)').allMatches(window)) {
+          hrefs.add(h.group(1)!);
+        }
+      }
+      if (hrefs.length < 2) continue;
+      return {
+        '数组': 'class="$cls"&&</a>',
+        '标题': body.toLowerCase().contains('title=') ? 'title="&&"' : 'p:h3||p:h2',
+        '链接': 'href="&&"',
+        '图片': 'data-original="&&"||data-src="&&"||src="&&"',
+        '副标题': 'class="updated">&&</div>',
+      };
+    }
+    return {};
+  }
+
+  /// JSON API：找顶层数组 + 标题/链接键 → j: 路径。
+  Map<String, String> _inferJson(String body) {
+    Object? root;
+    try {
+      root = jsonDecode(body);
+    } catch (_) {
+      return {};
+    }
+    if (root is! Map) return {};
+    for (final entry in root.entries) {
+      final v = entry.value;
+      if (v is! List || v.isEmpty || v.first is! Map) continue;
+      final first = v.first as Map;
+      final out = <String, String>{'数组': 'j:${entry.key}'};
+      for (final k in first.keys) {
+        final lk = k.toString().toLowerCase();
+        if (!out.containsKey('标题') &&
+            ['title', 'name', 'vod_name', 'text'].contains(lk)) {
+          out['标题'] = 'j:$k';
+        }
+        if (!out.containsKey('链接') &&
+            ['url', 'link', 'href', 'vod_play_url', 'id'].contains(lk)) {
+          out['链接'] = 'j:$k';
+        }
+      }
+      return out;
+    }
+    return {};
+  }
+
+  (bool, String) _verify(String? body, Map<String, String> rule, AutoSourceKind kind) {
+    if (kind == AutoSourceKind.blocked) {
+      return (false, '站点有挑战页，无法自动粗验');
+    }
+    for (final k in ['数组', '标题', '链接']) {
+      if ((rule[k] ?? '').isEmpty) return (false, '缺字段：$k');
+    }
+    final m = RegExp(r'class="([^"]+)"&&').firstMatch(rule['数组'] ?? '');
+    if (m != null && body != null) {
+      final cnt = body.split(m.group(1)!).length - 1;
+      if (cnt < 3) {
+        return (false, '数组锚点 ${m.group(1)} 只出现 $cnt 次(<3)，可能选错容器');
+      }
+    }
+    return (true, '粗验通过（锚点在页面重复出现）；请在规则编辑器里真实试跑');
+  }
+}
