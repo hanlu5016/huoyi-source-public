@@ -3,9 +3,12 @@ import 'package:flutter/material.dart';
 import '../core_bridge.dart' show AppRepository;
 import 'script_workbench.dart';
 
-/// 脚本工作台 v2（2026-12-03 重做 UI）。
-/// 布局：左侧文件列表；右侧三个标签【编辑】【测试】【结果】。
-/// 点测试后自动切到结果标签，每步结果独立大卡片；导出可选目录。
+/// 脚本工作台 v3（2026-12-04 响应式重做）。
+///
+/// 布局按屏宽自适应：
+/// - 窄屏（手机竖屏，<600dp）：上下布局——顶部文件选择条 + 标签页占满全宽；
+/// - 宽屏（平板/横屏，>=600dp）：左侧文件栏 + 右侧标签页。
+/// v2 的固定 210dp 侧栏在手机上把编辑器挤成一条窄缝，本版修掉。
 class ScriptWorkbenchScreen extends StatefulWidget {
   const ScriptWorkbenchScreen({super.key, required this.repository});
   final AppRepository repository;
@@ -60,18 +63,20 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
         _current = null;
         _results.clear();
       });
+      if (files.length == 1) _openFile(files.first);
     }
   }
 
   Future<void> _pickFolder() async {
     final dir = await _ctrl.pickFolder();
     if (dir != null && mounted) {
+      final list = _ctrl.listFiles();
       setState(() {
-        _files = _ctrl.listFiles();
+        _files = list;
         _current = null;
         _results.clear();
       });
-      if (_files.isEmpty) {
+      if (list.isEmpty) {
         _snack('目录里没找到 .js/.py 文件，请用「选择脚本文件」');
       }
     }
@@ -91,9 +96,7 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
     final f = _current;
     if (f == null) return;
     _ctrl.write(f, _editor.text);
-    setState(() {
-      _files = _ctrl.listFiles();
-    });
+    setState(() => _files = _ctrl.listFiles());
     _snack('已保存 ${f.name}');
   }
 
@@ -102,11 +105,13 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
     if (f == null) return;
     setState(() => _busy = true);
     final r = await _ctrl.validate(f, _editor.text);
-    if (mounted) setState(() {
-      _validateOk = r.ok;
-      _validateMsg = r.message;
-      _busy = false;
-    });
+    if (mounted) {
+      setState(() {
+        _validateOk = r.ok;
+        _validateMsg = r.message;
+        _busy = false;
+      });
+    }
   }
 
   Future<void> _run(String step) async {
@@ -117,8 +122,7 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
       _busy = true;
       _lastRunStep = step;
     });
-    // 直接切到结果页，让用户看得到在跑
-    _tab.index = 2;
+    _tab.animateTo(2);
     final result = await _ctrl.runStep(
       file: f,
       script: _editor.text,
@@ -130,16 +134,17 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
       flag: 'auto',
       playId: _playId.text.trim(),
     );
-    if (mounted) setState(() {
-      _results.insert(0, result);
-      _busy = false;
-    });
+    if (mounted) {
+      setState(() {
+        _results.insert(0, result);
+        _busy = false;
+      });
+    }
   }
 
   Future<void> _exportResults() async {
     final f = _current;
     if (f == null || _results.isEmpty) return;
-    // 让用户自己选导出目录
     final dir = await _ctrl.pickExportDir();
     if (dir == null || dir.isEmpty) {
       _snack('已取消导出');
@@ -152,14 +157,16 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
       exportDir: dir,
     );
     if (mounted) {
-      _snack('已导出到：\n$path\n（把这个文件发给 AI 即可辅助改源）');
+      _snack('已导出：\n$path');
     }
   }
 
   Future<void> _reload() async {
-    // AI 改完源文件后重载
     final f = _current;
-    if (f == null) return;
+    if (f == null) {
+      setState(() => _files = _ctrl.listFiles());
+      return;
+    }
     setState(() => _editor.text = _ctrl.read(f));
     _snack('已重载 ${f.name}');
   }
@@ -173,7 +180,6 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
 
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
         title: const Text('脚本工作台'),
@@ -182,39 +188,113 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
             key: const ValueKey('wb-reload'),
             icon: const Icon(Icons.refresh_rounded),
             onPressed: _reload,
-            tooltip: '重载源文件（AI 改完后点）',
+            tooltip: '重载源文件',
           ),
         ],
       ),
-      body: Row(
-        children: [
-          // 左侧文件栏（固定 210）
-          _filePanel(colors),
-          const VerticalDivider(width: 1),
-          // 右侧：标签页
-          if (_current == null)
-            const Expanded(
-              child: Center(
-                child: Padding(
-                  padding: EdgeInsets.all(24),
-                  child: Text(
-                    '先从左侧选择脚本文件\n（点「选择脚本文件」多选 .js/.py，或选文件夹）',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 15, color: Colors.grey),
-                  ),
-                ),
-              ),
-            )
-          else
-            Expanded(child: _workPanel(colors)),
-        ],
+      body: LayoutBuilder(
+        builder: (context, constraints) {
+          final wide = constraints.maxWidth >= 600;
+          return wide ? _wideLayout(context) : _narrowLayout(context);
+        },
       ),
     );
   }
 
-  Widget _filePanel(ColorScheme colors) {
+  // ---------- 窄屏：上下布局 ----------
+  Widget _narrowLayout(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Column(
+      children: [
+        // 顶部：选文件 + 当前文件选择
+        Container(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+          color: colors.surfaceContainerHighest.withValues(alpha: 0.4),
+          child: Row(
+            children: [
+              OutlinedButton.icon(
+                key: const ValueKey('wb-pick-files'),
+                onPressed: _pickFiles,
+                icon: const Icon(Icons.code, size: 18),
+                label: const Text('选文件'),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                key: const ValueKey('wb-pick-folder'),
+                onPressed: _pickFolder,
+                icon: const Icon(Icons.folder_open_outlined, size: 18),
+                label: const Text('选目录'),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _files.isEmpty
+                    ? Text('未选文件',
+                        style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant))
+                    : DropdownButtonHideUnderline(
+                        child: DropdownButton<SourceFile>(
+                          isExpanded: true,
+                          value: _current,
+                          hint: Text('选择文件（${_files.length}）',
+                              style: const TextStyle(fontSize: 12)),
+                          items: [
+                            for (final f in _files)
+                              DropdownMenuItem(
+                                value: f,
+                                child: Text(f.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 13)),
+                              ),
+                          ],
+                          onChanged: (f) { if (f != null) _openFile(f); },
+                        ),
+                      ),
+              ),
+            ],
+          ),
+        ),
+        if (_current == null)
+          const Expanded(
+            child: Center(
+              child: Padding(
+                padding: EdgeInsets.all(24),
+                child: Text(
+                  '点「选文件」多选 .js / .py 脚本\n选好后从上面的下拉框切换',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 14, color: Colors.grey),
+                ),
+              ),
+            ),
+          )
+        else
+          Expanded(child: _workArea(context, compact: true)),
+      ],
+    );
+  }
+
+  // ---------- 宽屏：左右布局 ----------
+  Widget _wideLayout(BuildContext context) {
+    return Row(
+      children: [
+        _sidePanel(context),
+        const VerticalDivider(width: 1),
+        if (_current == null)
+          const Expanded(
+            child: Center(
+              child: Text('从左侧选择脚本文件',
+                  style: TextStyle(fontSize: 15, color: Colors.grey)),
+            ),
+          )
+        else
+          Expanded(child: _workArea(context, compact: false)),
+      ],
+    );
+  }
+
+  Widget _sidePanel(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
     return SizedBox(
-      width: 210,
+      width: 240,
       child: Column(
         children: [
           Padding(
@@ -222,9 +302,8 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
             child: SizedBox(
               width: double.infinity,
               child: FilledButton.icon(
-                key: const ValueKey('wb-pick-files'),
                 onPressed: _pickFiles,
-                icon: const Icon(Icons.code),
+                icon: const Icon(Icons.code, size: 18),
                 label: const Text('选择脚本文件'),
               ),
             ),
@@ -234,40 +313,30 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
             child: SizedBox(
               width: double.infinity,
               child: OutlinedButton.icon(
-                key: const ValueKey('wb-pick-folder'),
                 onPressed: _pickFolder,
-                icon: const Icon(Icons.folder_open_outlined),
+                icon: const Icon(Icons.folder_open_outlined, size: 18),
                 label: const Text('选择源文件夹'),
               ),
             ),
           ),
-          if (_ctrl.exportDir != null)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              child: Text(
-                '导出目录：${_ctrl.exportDir}',
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 10, color: colors.onSurfaceVariant),
-              ),
-            ),
           const Divider(),
           Expanded(
             child: ListView.builder(
               itemCount: _files.length,
               itemBuilder: (_, i) {
                 final f = _files[i];
-                final selected = _current?.path == f.path;
+                final sel = _current?.path == f.path;
                 return ListTile(
                   dense: true,
-                  selected: selected,
+                  selected: sel,
                   selectedTileColor: colors.primaryContainer.withValues(alpha: 0.4),
                   leading: Icon(Icons.code, size: 18,
-                      color: selected ? colors.primary : null),
-                  title: Text(f.name, maxLines: 1,
+                      color: sel ? colors.primary : null),
+                  title: Text(f.name,
+                      maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12,
-                          fontWeight: selected ? FontWeight.bold : null)),
+                      style: TextStyle(fontSize: 13,
+                          fontWeight: sel ? FontWeight.bold : null)),
                   onTap: () => _openFile(f),
                 );
               },
@@ -278,57 +347,72 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
     );
   }
 
-  Widget _workPanel(ColorScheme colors) {
+  Widget _workArea(BuildContext context, {required bool compact}) {
+    final colors = Theme.of(context).colorScheme;
     return Column(
       children: [
-        TabBar(
-          controller: _tab,
-          tabs: const [
-            Tab(icon: Icon(Icons.play_circle_outline_rounded), text: '编辑'),
-            Tab(icon: Icon(Icons.play_arrow_rounded), text: '测试'),
-            Tab(icon: Icon(Icons.play_circle_filled_rounded), text: '结果'),
-          ],
-        ),
-        // 文件名 + 操作条（常驻）
+        // 文件操作条
         Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-          color: colors.surfaceContainerHighest.withValues(alpha: 0.5),
+          padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 14, vertical: 6),
           child: Row(
             children: [
-              Text(_current!.name, style: const TextStyle(fontWeight: FontWeight.bold)),
-              const Spacer(),
-              if (_validateMsg != null)
-                Flexible(
-                  child: Text(
-                    _validateMsg!,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 11,
-                        color: _validateOk ? colors.primary : colors.error),
-                  ),
+              Expanded(
+                child: Text(
+                  _current!.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
                 ),
-              const SizedBox(width: 8),
-              OutlinedButton.icon(
-                onPressed: _busy ? null : _validate,
-                icon: const Icon(Icons.check_rounded, size: 16),
-                label: const Text('校验'),
               ),
-              const SizedBox(width: 6),
-              FilledButton.icon(
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                onPressed: _busy ? null : _validate,
+                icon: Icon(Icons.check_rounded, size: 20,
+                    color: _validateMsg == null
+                        ? null
+                        : (_validateOk ? colors.primary : colors.error)),
+                tooltip: '校验',
+              ),
+              IconButton(
+                visualDensity: VisualDensity.compact,
                 onPressed: _saveFile,
-                icon: const Icon(Icons.save_rounded, size: 16),
-                label: const Text('保存'),
+                icon: const Icon(Icons.save_rounded, size: 20),
+                tooltip: '保存',
               ),
             ],
           ),
+        ),
+        if (_validateMsg != null)
+          Container(
+            width: double.infinity,
+            margin: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: (_validateOk ? colors.primaryContainer : colors.errorContainer)
+                  .withValues(alpha: 0.5),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Text(_validateMsg!,
+                style: TextStyle(fontSize: 11,
+                    color: _validateOk ? colors.onPrimaryContainer : colors.error)),
+          ),
+        // 标签页（文字式，窄屏不会被裁）
+        TabBar(
+          controller: _tab,
+          labelStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
+          tabs: const [
+            Tab(height: 40, text: '编辑'),
+            Tab(height: 40, text: '测试'),
+            Tab(height: 40, text: '结果'),
+          ],
         ),
         Expanded(
           child: TabBarView(
             controller: _tab,
             children: [
-              _editorTab(colors),
-              _testTab(colors),
-              _resultTab(colors),
+              _editorTab(),
+              _testTab(context),
+              _resultTab(context),
             ],
           ),
         ),
@@ -336,75 +420,74 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
     );
   }
 
-  Widget _editorTab(ColorScheme colors) {
+  Widget _editorTab() {
+    // 代码区：等宽字，横向可滚，避免窄屏逐字折行
     return Padding(
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.all(10),
       child: TextField(
         controller: _editor,
         maxLines: null,
         expands: true,
-        style: const TextStyle(fontFamily: 'monospace', fontSize: 12, height: 1.4),
+        textAlignVertical: TextAlignVertical.top,
+        style: const TextStyle(fontFamily: 'monospace', fontSize: 12, height: 1.5),
         decoration: const InputDecoration(
           border: OutlineInputBorder(),
-          hintText: '脚本内容（可直接编辑，AI 也可改这个文件）',
+          isDense: true,
+          contentPadding: EdgeInsets.all(10),
+          hintText: '脚本内容',
         ),
       ),
     );
   }
 
-  Widget _testTab(ColorScheme colors) {
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('测试参数', style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 12),
-          Wrap(
-            spacing: 12,
-            runSpacing: 12,
-            children: [
-              _field('分类ID', _category, 140),
-              _field('页码', _page, 100),
-              _field('搜索词', _query, 160),
-              _field('详情ID', _vodId, 140),
-              _field('播放ID', _playId, 160),
-            ],
-          ),
-          const SizedBox(height: 24),
-          Text('分步执行', style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 8),
-          Text('点任意按钮 → 自动跳到「结果」标签显示该项结果',
-              style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant)),
-          const SizedBox(height: 12),
-          Wrap(
-            spacing: 12,
-            runSpacing: 12,
-            children: [
-              for (final s in ['home', 'category', 'search', 'detail', 'play'])
-                SizedBox(
-                  width: 130,
-                  child: FilledButton.icon(
-                    onPressed: _busy ? null : () => _run(s),
-                    icon: const Icon(Icons.play_circle_outline_rounded),
-                    label: Text(s),
-                  ),
-                ),
-            ],
-          ),
-          if (_busy && _lastRunStep != null) ...[
-            const SizedBox(height: 20),
-            Row(
-              children: [
-                const SizedBox(width: 16, height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2)),
-                const SizedBox(width: 10),
-                Text('正在测试 $_lastRunStep …（结果页会自动显示）'),
-              ],
-            ),
+  Widget _testTab(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return ListView(
+      padding: const EdgeInsets.all(14),
+      children: [
+        Text('测试参数', style: Theme.of(context).textTheme.titleSmall),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: [
+            _field('分类ID', _category, 130),
+            _field('页码', _page, 90),
+            _field('搜索词', _query, 150),
+            _field('详情ID', _vodId, 130),
+            _field('播放ID', _playId, 150),
           ],
+        ),
+        const SizedBox(height: 20),
+        Text('分步执行', style: Theme.of(context).textTheme.titleSmall),
+        const SizedBox(height: 4),
+        Text('点按钮后自动切到「结果」标签',
+            style: TextStyle(fontSize: 11, color: colors.onSurfaceVariant)),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: [
+            for (final s in ['home', 'category', 'search', 'detail', 'play'])
+              FilledButton(
+                onPressed: _busy ? null : () => _run(s),
+                child: Text(s),
+              ),
+          ],
+        ),
+        if (_busy && _lastRunStep != null) ...[
+          const SizedBox(height: 20),
+          Row(
+            children: [
+              const SizedBox(
+                  width: 16, height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2)),
+              const SizedBox(width: 10),
+              Text('正在测试 $_lastRunStep …'),
+            ],
+          ),
         ],
-      ),
+      ],
     );
   }
 
@@ -417,19 +500,22 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
           labelText: label,
           border: const OutlineInputBorder(),
           isDense: true,
+          contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
         ),
+        style: const TextStyle(fontSize: 13),
       ),
     );
   }
 
-  Widget _resultTab(ColorScheme colors) {
+  Widget _resultTab(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
     if (_busy && _results.isEmpty) {
       return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             const CircularProgressIndicator(),
-            const SizedBox(height: 16),
+            const SizedBox(height: 14),
             Text('正在测试 $_lastRunStep …'),
           ],
         ),
@@ -437,38 +523,37 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
     }
     if (_results.isEmpty) {
       return const Center(
-        child: Text('还没有测试结果\n去「测试」标签点一个按钮',
-            textAlign: TextAlign.center, style: TextStyle(color: Colors.grey)),
+        child: Text('还没有结果\n去「测试」标签点一个按钮',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: Colors.grey)),
       );
     }
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
           child: Row(
             children: [
-              Text('测试结果（${_results.length}）',
-                  style: Theme.of(context).textTheme.titleMedium),
+              Text('结果（${_results.length}）',
+                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
               const Spacer(),
-              OutlinedButton.icon(
-                key: const ValueKey('wb-clear'),
+              TextButton(
                 onPressed: () => setState(() => _results.clear()),
-                icon: const Icon(Icons.delete_sweep_outlined, size: 16),
-                label: const Text('清空'),
+                child: const Text('清空'),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 4),
               FilledButton.icon(
                 key: const ValueKey('wb-export'),
                 onPressed: _exportResults,
                 icon: const Icon(Icons.save_rounded, size: 16),
-                label: const Text('导出（选目录）'),
+                label: const Text('导出'),
               ),
             ],
           ),
         ),
         Expanded(
           child: ListView.builder(
-            padding: const EdgeInsets.symmetric(horizontal: 14),
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
             itemCount: _results.length,
             itemBuilder: (_, i) => _resultCard(_results[i], colors),
           ),
@@ -479,68 +564,65 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
 
   Widget _resultCard(StepResult r, ColorScheme colors) {
     return Card(
-      margin: const EdgeInsets.only(bottom: 12),
+      margin: const EdgeInsets.only(bottom: 10),
       child: Padding(
-        padding: const EdgeInsets.all(14),
+        padding: const EdgeInsets.all(12),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
               children: [
                 Icon(r.ok ? Icons.check_rounded : Icons.delete_sweep_outlined,
-                    color: r.ok ? colors.primary : colors.error, size: 20),
-                const SizedBox(width: 8),
+                    color: r.ok ? colors.primary : colors.error, size: 18),
+                const SizedBox(width: 6),
                 Text(r.step.toUpperCase(),
-                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-                const SizedBox(width: 10),
+                    style: const TextStyle(
+                        fontWeight: FontWeight.bold, fontSize: 14)),
+                const SizedBox(width: 8),
                 Text('${r.elapsedMs}ms · ${r.parsed.length}条',
-                    style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant)),
+                    style: TextStyle(fontSize: 11, color: colors.onSurfaceVariant)),
               ],
             ),
             if (r.error.isNotEmpty) ...[
-              const SizedBox(height: 10),
+              const SizedBox(height: 8),
               Container(
                 width: double.infinity,
-                padding: const EdgeInsets.all(10),
+                padding: const EdgeInsets.all(8),
                 decoration: BoxDecoration(
                   color: colors.errorContainer.withValues(alpha: 0.5),
-                  borderRadius: BorderRadius.circular(6),
+                  borderRadius: BorderRadius.circular(5),
                 ),
-                child: SelectableText('错误：${r.error}',
-                    style: TextStyle(fontSize: 12, color: colors.error)),
+                child: SelectableText(r.error,
+                    style: TextStyle(fontSize: 11, color: colors.error)),
               ),
             ],
             if (r.parsed.isNotEmpty) ...[
-              const SizedBox(height: 10),
-              Text('解析结果（${r.parsed.length}条）：',
-                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-              const SizedBox(height: 4),
-              ...r.parsed.take(20).map((item) => Padding(
-                padding: const EdgeInsets.symmetric(vertical: 2),
-                child: SelectableText(
-                  item.entries.map((e) => '${e.key}=${e.value}').join('  |  '),
-                  maxLines: 2,
-                  style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
-                ),
-              )),
+              const SizedBox(height: 8),
+              ...r.parsed.take(15).map((item) => Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: SelectableText(
+                      item.entries.map((e) => '${e.key}=${e.value}').join('  |  '),
+                      maxLines: 2,
+                      style: const TextStyle(fontSize: 10.5, fontFamily: 'monospace'),
+                    ),
+                  )),
             ],
-            if (r.raw.isNotEmpty) ...[
-              const SizedBox(height: 10),
+            if (r.raw.isNotEmpty)
               ExpansionTile(
                 dense: true,
-                title: const Text('原始返回（点开看完整数据）',
-                    style: TextStyle(fontSize: 12)),
+                tilePadding: EdgeInsets.zero,
+                title: const Text('原始返回', style: TextStyle(fontSize: 12)),
                 children: [
                   Container(
                     width: double.infinity,
                     padding: const EdgeInsets.all(8),
                     color: colors.surfaceContainerHighest,
                     child: SelectableText(r.raw,
-                        style: const TextStyle(fontSize: 10, fontFamily: 'monospace')),
+                        style: const TextStyle(
+                            fontSize: 10, fontFamily: 'monospace')),
                   ),
                 ],
               ),
-            ],
           ],
         ),
       ),
