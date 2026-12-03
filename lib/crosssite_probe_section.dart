@@ -57,6 +57,8 @@ class _CrossSiteProbeSectionState extends State<CrossSiteProbeSection> {
   final _deferred = <String>{};
   final _probeTokens = <String, int>{};
   var _generation = 0;
+  /// 2026-12-03：退出详情页后置真，传给 probePlans 停掉后续探测。
+  bool _stopped = false;
 
   /// 弹窗内容刷新通知：弹窗与入口行共用同一份探活状态，状态变化时
   /// 既 setState（入口行重建）也 bump 它（弹窗内 AnimatedBuilder 重建）。
@@ -77,8 +79,13 @@ class _CrossSiteProbeSectionState extends State<CrossSiteProbeSection> {
   @override
   void initState() {
     super.initState();
-    _service =
-        widget.service ?? CrossSiteProbeService(repository: widget.repository);
+    _service = widget.service ??
+        // 2026-12-03：全部源自动测——放宽预算与并发，避免测不完转懒查。
+        CrossSiteProbeService(
+          repository: widget.repository,
+          eagerBudget: const Duration(seconds: 180),
+          concurrency: 8,
+        );
     _plans = _computePlans();
     widget.store.addListener(_onStoreChanged);
     _startEagerProbes();
@@ -131,18 +138,19 @@ class _CrossSiteProbeSectionState extends State<CrossSiteProbeSection> {
   void dispose() {
     widget.store.removeListener(_onStoreChanged);
     _generation++;
+    _stopped = true; // 停掉在途/后续探测
     _sheetRefresh.dispose();
     super.dispose();
   }
 
   void _startEagerProbes() {
     final generation = _generation;
+    // 2026-12-03：全部源都自动测（含 lazy 站），不再只测 eager 子集。
+    // 去掉 !plan.provider.lazy 过滤与 _deferred 等待——所有可见站一次性测完。
     final targets = _plans
         .where(
           (plan) =>
               plan.siteId != null &&
-              !plan.provider.lazy &&
-              !_deferred.contains(plan.provider.id) &&
               !_results.containsKey(plan.provider.id) &&
               !_probing.contains(plan.provider.id),
         )
@@ -156,6 +164,7 @@ class _CrossSiteProbeSectionState extends State<CrossSiteProbeSection> {
           .probePlans(
             targets,
             widget.avId,
+            shouldStop: () => _stopped || generation != _generation,
             onResult: (result) {
               if (!mounted || generation != _generation) return;
               _refreshDisplay(() {
