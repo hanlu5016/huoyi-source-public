@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 
 import '../core_bridge.dart' show AppRepository;
@@ -6,6 +8,7 @@ import '../rule_editor_screen.dart';
 import 'auto_source_v2.dart';
 import 'recorder_analyzer.dart';
 import 'recorder_screen.dart';
+import '../import_center.dart';
 import '../element_picker_screen.dart';
 
 /// 自动写源页 v2（方案B增强）：输入网址 → 深度分析（分类/详情/播放/JS）
@@ -124,27 +127,40 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
   Future<void> _registerRecordedSource() async {
     final plan = _recordedPlan;
     if (plan == null || plan.script.isEmpty) return;
+    if (!plan.validation.ok) {
+      setState(() => _error = '脚本验证未通过，请修正后再导入：\n${plan.validation.message}');
+      return;
+    }
+    final store = widget.store;
+    if (store == null) {
+      setState(() => _error = '缺少本地存储，无法导入源');
+      return;
+    }
     setState(() => _busy = true);
     try {
-      await widget.repository.addCustomSource(
-        name: plan.sourceName,
-        base: plan.playUrl.isNotEmpty ? plan.playUrl : _url.text.trim(),
-        rule: plan.script,
-        kind: 'js',
-      );
-      final store = widget.store;
-      if (store != null) {
-        await store.syncCustomSources(await widget.repository.customSources());
-      }
+      // JS 蜘蛛源走文件导入通道（ImportEngine），不是 addCustomSource
+      // （后者只认 XBPQ JSON，会报"需包含主页url"）。
+      final engine = ImportEngine(store: store, repository: widget.repository);
+      final report = await engine.importAll([
+        ImportCandidate(
+          name: plan.fileName,
+          bytes: utf8.encode(plan.script),
+          ext: 'js',
+        ),
+      ]);
       if (mounted) {
+        final first = report.outcomes.isNotEmpty ? report.outcomes.first : null;
+        final msg = first != null
+            ? '${first.status.name}：${first.reason}'
+            : report.summary;
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已注册源「${plan.sourceName}」')),
+          SnackBar(content: Text('导入结果：$msg')),
         );
       }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('注册失败：$e（可手动复制脚本导入）')),
+          SnackBar(content: Text('导入失败：$e（可复制脚本手动导入）')),
         );
       }
     } finally {
@@ -348,6 +364,57 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
                       Text('· $n',
                           style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant)),
                     ],
+                    const SizedBox(height: 10),
+                    // 验证结果：错误红/警告黄/通过绿，便于调试脚本
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: _recordedPlan!.validation.ok
+                            ? colors.primaryContainer.withValues(alpha: 0.4)
+                            : colors.errorContainer.withValues(alpha: 0.4),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                _recordedPlan!.validation.ok
+                                    ? Icons.check_circle
+                                    : Icons.error,
+                                size: 16,
+                                color: _recordedPlan!.validation.ok
+                                    ? colors.primary
+                                    : colors.error,
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                _recordedPlan!.validation.message,
+                                style: TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 12,
+                                  color: _recordedPlan!.validation.ok
+                                      ? colors.primary
+                                      : colors.error,
+                                ),
+                              ),
+                            ],
+                          ),
+                          for (final e in _recordedPlan!.validation.errors) ...[
+                            const SizedBox(height: 4),
+                            SelectableText('✗ $e',
+                                style: TextStyle(fontSize: 11, color: colors.error)),
+                          ],
+                          for (final w in _recordedPlan!.validation.warnings) ...[
+                            const SizedBox(height: 4),
+                            Text('! $w',
+                                style: TextStyle(fontSize: 11, color: colors.tertiary)),
+                          ],
+                        ],
+                      ),
+                    ),
                     const SizedBox(height: 10),
                     Text('生成的取流脚本：',
                         style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
