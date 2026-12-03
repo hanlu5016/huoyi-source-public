@@ -284,8 +284,60 @@ const wcPrelude = `
     }
   };
 
+  // 同步版接口：脚本工作台的 spider 函数是同步调用的，不能 await。
+  // 这里提供与 subtle 同语义但直接返回值的 subtleSync，供自写蜘蛛使用。
+  var subtleSync = {
+    generateKey: function(alg, extractable, usages){
+      need(alg && (alg.name==='ECDH'), '仅支持 ECDH generateKey');
+      var kp = __wcSync.genKeyPair();
+      need(kp, 'generateKey 失败');
+      return {publicKey: new Key('public', kp.pub, [], alg), privateKey: new Key('private', kp.priv, usages||['deriveBits'], alg)};
+    },
+    exportKey: function(format, key){
+      need(format==='raw' && key && key.__raw, 'exportKey 参数错误');
+      return ab(key.__raw);
+    },
+    importKey: function(format, keyData, alg, extractable, usages){
+      var b64=b64encode(toBytes(keyData));
+      var a=(alg&&alg.name||'').toUpperCase();
+      var t = a==='ECDH' ? 'public' : 'secret';
+      return new Key(t, b64, usages||[], alg||{});
+    },
+    deriveBits: function(params, privKey, length){
+      need(privKey && privKey.type==='private' && params && params.public, 'deriveBits 参数错误');
+      var shared = __wcSync.deriveShared(privKey.__raw, params.public.__raw);
+      need(shared, 'deriveBits 失败');
+      var want = Math.ceil((length||256)/8);
+      var bytes = b64decode(shared);
+      return bytes.length < want ? ab(shared) : bytes.slice(0,want).buffer;
+    },
+    deriveKey: function(params, baseKey, derivedAlg, extractable, usages){
+      need(params && params.name==='HKDF', '仅支持 HKDF deriveKey');
+      var saltB64 = b64encode(toBytes(params.salt));
+      var infoB64 = b64encode(toBytes(params.info));
+      var out = __wcSync.hkdf(baseKey.__raw, saltB64, infoB64, Math.ceil((derivedAlg.length||256)/8));
+      need(out, 'deriveKey 失败');
+      return new Key('secret', out, usages||['encrypt','decrypt'], derivedAlg||{});
+    },
+    encrypt: function(params, key, data){
+      var ivB64=b64encode(toBytes(params.iv));
+      var aadB64=b64encode(toBytes(params.additionalData||new ArrayBuffer(0)));
+      var ptB64=b64encode(toBytes(data));
+      var out=__wcSync.aesGcmEncrypt(key.__raw, ivB64, aadB64, ptB64);
+      need(out,'encrypt 失败'); return ab(out);
+    },
+    decrypt: function(params, key, data){
+      var ivB64=b64encode(toBytes(params.iv));
+      var aadB64=b64encode(toBytes(params.additionalData||new ArrayBuffer(0)));
+      var ctB64=b64encode(toBytes(data));
+      var out=__wcSync.aesGcmDecrypt(key.__raw, ivB64, aadB64, ctB64);
+      need(out,'decrypt 失败'); return ab(out);
+    }
+  };
+
   var cryptoObj = globalThis.crypto || {};
   cryptoObj.subtle = subtle;
+  cryptoObj.subtleSync = subtleSync;
   cryptoObj.getRandomValues = function(arr){
     var n = arr && arr.length ? arr.length : 0;
     var b = b64decode(__wcSync.randomBytes(n));
