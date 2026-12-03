@@ -43,6 +43,7 @@ import 'widgets.dart';
 import 'resource_settings_screen.dart';
 import 'viewing_experience_screen.dart';
 import 'auto_source/auto_source_screen.dart';
+import 'script_workbench_screen.dart';
 import 'rule_editor_screen.dart';
 import 'theme_settings_screen.dart';
 import 'hongguo_device_screen.dart';
@@ -569,6 +570,16 @@ class _SettingsScreenState extends State<SettingsScreen>
           onTap: () => _push(AutoSourceScreen(
             repository: widget.repository,
             store: widget.store,
+          )),
+        ),
+        _SettingsItem(
+          keyName: 'script-workbench-entry',
+          icon: Icons.code_rounded,
+          lucide: LucideIcons.code,
+          title: '脚本工作台',
+          detail: '本地 JS/PY 源编辑、分步测试、导出结果给 AI 改源',
+          onTap: () => _push(ScriptWorkbenchScreen(
+            repository: widget.repository,
           )),
         ),
         _SettingsItem(
