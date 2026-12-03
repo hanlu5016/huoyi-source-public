@@ -67,7 +67,6 @@ class WorkbenchController {
     final files = await FilePicker.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['js', 'py'],
-      allowMultiple: true,
     );
     if (files == null || files.isEmpty) return const [];
     final out = <SourceFile>[];
