@@ -57,6 +57,17 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen> {
     }
   }
 
+  Future<void> _pickFiles() async {
+    final files = await _ctrl.pickFiles();
+    if (files.isNotEmpty) {
+      setState(() {
+        _files = files;
+        _current = null;
+        _results.clear();
+      });
+    }
+  }
+
   void _openFile(SourceFile f) {
     setState(() {
       _current = f;
@@ -159,11 +170,22 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen> {
               children: [
                 Padding(
                   padding: const EdgeInsets.all(8),
-                  child: FilledButton.icon(
-                    key: const ValueKey('wb-pick-folder'),
-                    onPressed: _pickFolder,
-                    icon: const Icon(Icons.folder_open),
-                    label: const Text('选择源文件夹'),
+                  child: Column(
+                    children: [
+                      FilledButton.icon(
+                        key: const ValueKey('wb-pick-files'),
+                        onPressed: _pickFiles,
+                        icon: const Icon(Icons.code),
+                        label: const Text('选择脚本文件'),
+                      ),
+                      const SizedBox(height: 6),
+                      OutlinedButton.icon(
+                        key: const ValueKey('wb-pick-folder'),
+                        onPressed: _pickFolder,
+                        icon: const Icon(Icons.folder_open),
+                        label: const Text('选择源文件夹'),
+                      ),
+                    ],
                   ),
                 ),
                 if (_ctrl.folder != null)
