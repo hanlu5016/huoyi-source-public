@@ -321,6 +321,18 @@ abstract class AppRepository {
     String kind = '',
   }) async => throw AppFailure('当前环境不支持自定义源');
 
+  /// 脚本工作台：直接执行任意 JS 蜘蛛脚本（无需注册源）。
+  Future<Map<String, dynamic>> jsSpiderRunScript(
+    String script,
+    String operation, {
+    String category = '',
+    int page = 1,
+    String query = '',
+    String vodId = '',
+    String flag = '',
+    String playId = '',
+  }) async => throw AppFailure('当前环境不支持脚本直跑');
+
   /// 导出全部自定义源为 JSON 文本（含 XBPQ 规则原文）。
   Future<String> exportCustomSources() async => throw AppFailure('当前环境不支持自定义源');
 
@@ -1118,6 +1130,43 @@ class NativeRepository extends AppRepository {
     } catch (error) {
       throw AppFailure(error.toString());
     }
+  }
+
+  /// 2026-12-03：脚本工作台——直接执行任意 JS 蜘蛛脚本（无需注册源/授权）。
+  /// [script] 是完整脚本内容，[operation] 为 home/category/search/detail/player。
+  /// Go 侧 jsSpiderDispatch 会把语法错误、缺函数等原始错误抛出，调用方可展示。
+  @override
+  Future<Map<String, dynamic>> jsSpiderRunScript(
+    String script,
+    String operation, {
+    String category = '',
+    int page = 1,
+    String query = '',
+    String vodId = '',
+    String flag = '',
+    String playId = '',
+  }) async {
+    final result = await _call({
+      'action': 'jsSpider',
+      'content': script,
+      'command': operation,
+      'category': category,
+      'page': page,
+      'query': query,
+      'drama': {
+        'id': vodId,
+        'source': 'workbench',
+        'sourceId': vodId,
+        'title': '',
+        'description': '',
+        'cover': '',
+      },
+      'flag': flag,
+      'playId': playId,
+    });
+    final inner = result['result'];
+    if (inner is Map) return Map<String, dynamic>.from(inner);
+    return {};
   }
 
   Future<Map<String, dynamic>> _jsCall(
