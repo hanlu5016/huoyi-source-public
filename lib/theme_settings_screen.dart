@@ -75,7 +75,7 @@ class _ThemeSettingsScreenState extends State<ThemeSettingsScreen> {
   }
 
   Future<void> _reset() async {
-    await widget.store.setAppTheme(AppThemeMode.xpWindows);
+    await widget.store.setAppTheme(AppThemeMode.minimalCard);
     if (mounted) setState(() {});
   }
 
