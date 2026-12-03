@@ -542,6 +542,7 @@ class CrossSiteProbeService {
     List<CrossSiteRowPlan> plans,
     String avId, {
     required void Function(CrossSiteProbeResult result) onResult,
+    bool Function()? shouldStop,
   }) async {
     final targets = plans.where((plan) => plan.siteId != null).toList();
     if (targets.isEmpty) return;
@@ -549,10 +550,14 @@ class CrossSiteProbeService {
     var next = 0;
     Future<void> worker() async {
       while (true) {
+        // 2026-12-03：退出详情页时停止发起新探测。
+        if (shouldStop?.call() == true) return;
         if (next >= targets.length) return;
         if (DateTime.now().isAfter(deadline)) return;
         final plan = targets[next++];
         final result = await probeProvider(plan.provider, plan.siteId!, avId);
+        // 请求在途时用户退出：结果已回来也不再回调（避免 UI 更新抖动）。
+        if (shouldStop?.call() == true) return;
         onResult(result);
       }
     }
