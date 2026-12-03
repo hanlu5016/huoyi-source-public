@@ -721,6 +721,12 @@ func (c *jsSpiderCtx) runtime() *goja.Runtime {
 	rt.Set("console", console)
 	rt.Set("log", guard(func(call goja.FunctionCall) goja.Value { return goja.Undefined() }))
 	rt.Set("print", guard(func(call goja.FunctionCall) goja.Value { return goja.Undefined() }))
+	// 2026-12-03：注入 WebCrypto 子集（ECDH/HKDF/AES-GCM），让依赖
+	// crypto.subtle 的 quickjs 插件脚本（如黄果 dx150 加密握手）能运行。
+	// prelude 在此立即执行，runtime 创建后 crypto.subtle 即就绪。
+	if prelude := installWebCrypto(rt); prelude != "" {
+		_, _ = rt.RunString(prelude)
+	}
 	return rt
 }
 
