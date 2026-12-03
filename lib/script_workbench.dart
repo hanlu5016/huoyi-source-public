@@ -56,7 +56,7 @@ class WorkbenchController {
 
   /// 选择本地源文件夹
   Future<String?> pickFolder() async {
-    final dir = await FilePicker.platform.getDirectoryPath();
+    final dir = await FilePicker.getDirectoryPath(dialogTitle: '选择源文件夹');
     if (dir != null && dir.isNotEmpty) folder = dir;
     return folder;
   }
@@ -182,6 +182,9 @@ class WorkbenchController {
     if (file.type == ScriptType.py) {
       try {
         final v = await PyBridge.validate(script);
+        if (v == null) {
+          return (ok: true, message: 'Python 运行时不可用，跳过宿主校验（仅编辑保存）');
+        }
         final msg = v.error.isNotEmpty
             ? v.error
             : (v.missing.isNotEmpty ? '缺少方法：${v.missing.join(", ")}' : '语法错误');
