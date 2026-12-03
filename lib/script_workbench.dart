@@ -91,6 +91,17 @@ class WorkbenchController {
 
   List<SourceFile> _pickedFiles = const [];
 
+  /// 用户选择的导出目录（独立，不跟随源文件夹）。
+  String? _exportDir;
+  String? get exportDir => _exportDir;
+
+  /// 弹出目录选择器，设置导出目录。
+  Future<String?> pickExportDir() async {
+    final dir = await FilePicker.getDirectoryPath(dialogTitle: '选择结果导出目录');
+    if (dir != null && dir.isNotEmpty) _exportDir = dir;
+    return _exportDir;
+  }
+
   /// 列出文件夹里的 .js/.py 文件
   List<SourceFile> listFiles() {
     // 优先用「选文件」模式加入的文件（可靠拿到真实路径）
