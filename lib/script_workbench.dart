@@ -54,29 +54,66 @@ class WorkbenchController {
 
   String? folder;
 
-  /// 选择本地源文件夹
+  /// 选择本地源文件夹（目录选择器可能返回 URI，需校验）
   Future<String?> pickFolder() async {
     final dir = await FilePicker.getDirectoryPath(dialogTitle: '选择源文件夹');
     if (dir != null && dir.isNotEmpty) folder = dir;
     return folder;
   }
 
+  /// 直接选脚本文件（多选）——绕开目录选择返回 URI 的问题。
+  /// 返回加入的文件列表（复制路径到内部记录，folder 设为文件所在目录）。
+  Future<List<SourceFile>> pickFiles() async {
+    final files = await FilePicker.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['js', 'py'],
+      allowMultiple: true,
+    );
+    if (files == null || files.isEmpty) return const [];
+    final out = <SourceFile>[];
+    for (final f in files) {
+      final p = f.path;
+      if (p == null || p.isEmpty) continue;
+      if (!File(p).existsSync()) continue; // URI 不是真实路径则跳过
+      final lower = p.toLowerCase();
+      out.add(SourceFile(
+        path: p,
+        type: lower.endsWith('.py') ? ScriptType.py : ScriptType.js,
+        name: f.name,
+      ));
+    }
+    _pickedFiles = out;
+    if (out.isNotEmpty) {
+      final idx = out.first.path.lastIndexOf(Platform.pathSeparator);
+      if (idx > 0) folder = out.first.path.substring(0, idx);
+    }
+    return out;
+  }
+
+  List<SourceFile> _pickedFiles = const [];
+
   /// 列出文件夹里的 .js/.py 文件
   List<SourceFile> listFiles() {
+    // 优先用「选文件」模式加入的文件（可靠拿到真实路径）
+    if (_pickedFiles.isNotEmpty) return _pickedFiles;
     if (folder == null) return const [];
     final dir = Directory(folder!);
     if (!dir.existsSync()) return const [];
     final out = <SourceFile>[];
-    for (final f in dir.listSync()) {
-      if (f is! File) continue;
-      final lower = f.path.toLowerCase();
-      if (lower.endsWith('.js')) {
-        out.add(SourceFile(path: f.path, type: ScriptType.js,
-            name: f.uri.pathSegments.last));
-      } else if (lower.endsWith('.py')) {
-        out.add(SourceFile(path: f.path, type: ScriptType.py,
-            name: f.uri.pathSegments.last));
+    try {
+      for (final f in dir.listSync()) {
+        if (f is! File) continue;
+        final lower = f.path.toLowerCase();
+        if (lower.endsWith('.js')) {
+          out.add(SourceFile(path: f.path, type: ScriptType.js,
+              name: f.uri.pathSegments.last));
+        } else if (lower.endsWith('.py')) {
+          out.add(SourceFile(path: f.path, type: ScriptType.py,
+              name: f.uri.pathSegments.last));
+        }
       }
+    } catch (_) {
+      return const [];
     }
     out.sort((a, b) => a.name.compareTo(b.name));
     return out;
