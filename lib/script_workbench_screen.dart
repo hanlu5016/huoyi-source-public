@@ -145,19 +145,44 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
   Future<void> _exportResults() async {
     final f = _current;
     if (f == null || _results.isEmpty) return;
-    final dir = await _ctrl.pickExportDir();
-    if (dir == null || dir.isEmpty) {
-      _snack('已取消导出');
+    String dir;
+    try {
+      final picked = await _ctrl.pickExportDir();
+      if (picked != null && picked.isNotEmpty) {
+        dir = picked;
+      } else {
+        // 选择器不可用或用户取消：回退到 App 下载目录（确定可写）
+        dir = await widget.repository.downloadDirectory();
+        if (!mounted) return;
+        final ok = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('导出到下载目录？'),
+            content: Text('目录选择器不可用或已取消。\n将导出到：\n$dir'),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+              FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('导出')),
+            ],
+          ),
+        );
+        if (ok != true) return;
+      }
+    } catch (_) {
+      _snack('选择导出目录失败');
       return;
     }
-    final path = await _ctrl.exportResults(
-      file: f,
-      script: _editor.text,
-      results: _results,
-      exportDir: dir,
-    );
-    if (mounted) {
-      _snack('已导出：\n$path');
+    try {
+      final path = await _ctrl.exportResults(
+        file: f,
+        script: _editor.text,
+        results: _results,
+        exportDir: dir,
+      );
+      if (mounted) {
+        _snack('已导出到：\n$path\n（把该文件名发给 AI 即可辅助改源）');
+      }
+    } catch (e) {
+      if (mounted) _snack('导出失败：$e');
     }
   }
 
