@@ -145,33 +145,10 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
   Future<void> _exportResults() async {
     final f = _current;
     if (f == null || _results.isEmpty) return;
-    // 2026-12-04：SAF 目录选择器在部分 ROM 上会卡住不弹——
-    // 先用对话框让用户选路径方式，SAF 只在用户明确要求时才调用。
-    String? dir;
-    final choice = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('导出结果'),
-        content: const Text('选择导出位置：'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, 'download'),
-            child: const Text('下载目录（推荐）'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, 'pick'),
-            child: const Text('自选目录'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, null),
-            child: const Text('取消'),
-          ),
-        ],
-      ),
-    );
-    if (!mounted) return;
-    if (choice == null) return; // 取消
-    if (choice == 'pick') {
+    // 2026-12-04：去掉"下载目录"选项——记住上次的导出目录，没选过
+    // 才弹目录选择器；之后每次一键导出到同一目录（覆盖旧结果）。
+    var dir = _ctrl.exportDir;
+    if (dir == null || dir.isEmpty) {
       try {
         dir = await _ctrl.pickExportDir();
       } catch (_) {
@@ -179,37 +156,27 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
       }
       if (!mounted) return;
       if (dir == null || dir.isEmpty) {
-        _snack('未选择目录，已取消导出');
+        _snack('未选择导出目录，已取消');
         return;
       }
-    } else {
-      try {
-        dir = await widget.repository.downloadDirectory();
-      } catch (_) {
-        _snack('取下载目录失败');
-        return;
-      }
-      if (!mounted) return;
-      if (dir.isEmpty) {
-        _snack('下载目录不可用');
-        return;
-      }
+      setState(() {}); // 左栏显示已选目录
     }
+    String path;
     try {
-      final path = await _ctrl.exportResults(
+      path = await _ctrl.exportResults(
         file: f,
         script: _editor.text,
         results: _results,
         exportDir: dir,
       );
-      if (mounted) {
-        _snack('已导出到：\n$path\n（把该文件名发给 AI 即可辅助改源）');
-      }
     } catch (e) {
-      if (mounted) _snack('导出失败：$e');
+      if (mounted) _snack('导出失败：$e\n（若为 Permission denied，删掉旧结果文件再试）');
+      return;
+    }
+    if (mounted) {
+      _snack('已导出（覆盖旧文件）：\n$path');
     }
   }
-
   Future<void> _reload() async {
     final f = _current;
     if (f == null) {
