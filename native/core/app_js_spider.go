@@ -2,12 +2,14 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"regexp"
@@ -31,6 +33,34 @@ func jsSpiderHTTPClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	// 直连：显式置 nil，不继承环境变量代理。
 	transport.Proxy = nil
+	// 2026-12-04：部分站点/移动网络对 IPv6 的 POST 会读断（read tcp
+	// [2409:...] reset）。DNS 解析优先取 IPv4，避免走坏掉的 v6 路径。
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Resolver: &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				d := net.Dialer{Timeout: 5 * time.Second}
+				return d.DialContext(ctx, "udp", address)
+			},
+		},
+	}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		// 先解析出 IPv4 地址直连；解析不到 v4 再交回默认逻辑。
+		host, port, err := net.SplitHostPort(addr)
+		if err == nil {
+			ips, lookupErr := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if lookupErr == nil {
+				for _, ip := range ips {
+					if ip.IP.To4() != nil {
+						return dialer.DialContext(ctx, "tcp4", net.JoinHostPort(ip.IP.String(), port))
+					}
+				}
+			}
+		}
+		return dialer.DialContext(ctx, network, addr)
+	}
 	return &http.Client{
 		Transport: transport,
 		Jar:       jar,
