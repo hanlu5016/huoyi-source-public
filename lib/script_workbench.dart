@@ -310,4 +310,220 @@ class WorkbenchController {
     );
     return outPath;
   }
+
+  /// 2026-12-04：新建脚本——在导出目录（或指定目录）生成模板文件。
+  /// 返回新建的文件；目录不可写时抛异常由 UI 提示。
+  SourceFile createScript({
+    required ScriptType type,
+    required String name,
+    required String baseUrl,
+    String? dir,
+  }) {
+    final targetDir = dir ?? _exportDir ?? folder;
+    if (targetDir == null || targetDir.isEmpty) {
+      throw StateError('请先选择保存目录');
+    }
+    final d = Directory(targetDir);
+    if (!d.existsSync()) d.createSync(recursive: true);
+    var safe = name.trim().isEmpty ? '新源' : name.trim();
+    safe = safe.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+    final ext = type == ScriptType.js ? '.js' : '.py';
+    if (!safe.toLowerCase().endsWith(ext)) safe += ext;
+    final f = File('${d.path}${Platform.pathSeparator}$safe');
+    if (f.existsSync()) {
+      throw StateError('文件已存在：$safe');
+    }
+    final content = type == ScriptType.js
+        ? jsSpiderTemplate(baseUrl)
+        : pySpiderTemplate(baseUrl);
+    f.writeAsStringSync(content);
+    final sf = SourceFile(path: f.path, type: type,
+        name: f.uri.pathSegments.last);
+    _pickedFiles = [..._pickedFiles, sf];
+    return sf;
+  }
+
+  /// JS 蜘蛛模板（TVBox 协议骨架，含 home/category/detail/search/play）。
+  static String jsSpiderTemplate(String baseUrl) {
+    final base = baseUrl.trim().isEmpty ? 'https://example.com' : baseUrl.trim();
+    return '''// JS 蜘蛛模板（自动生成，2026-12-04）
+// 改 BASE 和注释里的选择器即可；工作台可分步测试。
+var X = {};
+X.MV = 'myspider';
+X.BASE = '$base';
+X.UA = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36';
+
+X._headers = function () {
+  return {'User-Agent': X.UA, 'Referer': X.BASE + '/'};
+};
+
+X._get = function (url) {
+  try {
+    var r = req(url, {headers: X._headers()});
+    if (!r || r.code !== 200) return '';
+    return r.content || '';
+  } catch (e) { return ''; }
+};
+
+// 首页分类（按站点实际改）
+X.homeContent = function () {
+  return JSON.stringify({
+    class: [
+      {type_id: '1', type_name: '电影'},
+      {type_id: '2', type_name: '电视剧'}
+    ],
+    list: []
+  });
+};
+
+X.homeVodContent = function () { return JSON.stringify({list: []}); };
+
+// 分类列表：按站点 HTML 结构改正则
+X.categoryContent = function (tid, pg, filter, extend) {
+  var url = X.BASE + '/list/' + tid + '/' + pg + '.html';
+  var html = X._get(url);
+  var list = [];
+  // 示例正则：<a href="/detail/123.html" title="片名">
+  var re = /<a\\s[^>]*href="(\\/detail\\/\\d+\\.html)"[^>]*title="([^"]+)"/gi, m;
+  while ((m = re.exec(html))) {
+    list.push({vod_id: m[1], vod_name: m[2], vod_pic: ''});
+  }
+  return JSON.stringify({list: list, page: pg, pagecount: 999});
+};
+
+X.searchContent = function (kw, quick, pg) {
+  var html = X._get(X.BASE + '/search?wd=' + encodeURIComponent(kw));
+  var list = [];
+  var re = /<a\\s[^>]*href="(\\/detail\\/\\d+\\.html)"[^>]*title="([^"]+)"/gi, m;
+  while ((m = re.exec(html))) list.push({vod_id: m[1], vod_name: m[2]});
+  return JSON.stringify({list: list});
+};
+
+// 详情：返回剧集列表（vod_play_url 格式：标题\$链接#标题\$链接）
+X.detailContent = function (ids) {
+  var id = ids && ids[0] ? String(ids[0]) : String(ids || '');
+  var html = X._get(id.indexOf('http') === 0 ? id : X.BASE + id);
+  var name = '';
+  var nm = /<h1[^>]*>([^<]+)<\\/h1>/i.exec(html);
+  if (nm) name = nm[1].trim();
+  var eps = [];
+  var re = /<a\\s[^>]*href="([^"]*play[^"]*)"[^>]*>([^<]+)<\\/a>/gi, m;
+  while ((m = re.exec(html))) {
+    eps.push((m[2] || '').trim() + '\$' + m[1]);
+  }
+  return JSON.stringify({
+    list: [{
+      vod_id: id, vod_name: name, vod_pic: '',
+      vod_play_from: 'web', vod_play_url: eps.join('#')
+    }]
+  });
+};
+
+// 播放：返回直链或让播放器嗅探
+X.playerContent = function (flag, id, flags) {
+  return JSON.stringify({parse: 0, playUrl: id, url: id});
+};
+
+if (typeof module !== 'undefined' && module.exports) module.exports = X;
+else globalThis.spider = X;
+''';
+  }
+
+  /// PY 蜘蛛模板（CatVod 协议骨架）。
+  static String pySpiderTemplate(String baseUrl) {
+    final base = baseUrl.trim().isEmpty ? 'https://example.com' : baseUrl.trim();
+    return '''# PY 蜘蛛模板（自动生成，2026-12-04）
+# 改 BASE 和解析逻辑即可；工作台可分步测试。
+import json
+import re
+import urllib.parse
+import urllib.request
+
+try:
+    from base.spider import BaseSpider
+except Exception:
+    try:
+        from spider import BaseSpider
+    except Exception:
+        class BaseSpider:
+            pass
+
+
+class Spider(BaseSpider):
+    BASE = '$base'
+    UA = ('Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
+          'Chrome/120.0 Mobile Safari/537.36')
+
+    def getName(self):
+        return "MySpider"
+
+    def getDependence(self):
+        return []
+
+    def init(self, extend=""):
+        pass
+
+    def _get(self, url, headers=None):
+        h = {'User-Agent': self.UA, 'Referer': self.BASE + '/'}
+        if headers:
+            h.update(headers)
+        try:
+            req = urllib.request.Request(url, headers=h)
+            with urllib.request.urlopen(req, timeout=15) as r:
+                raw = r.read()
+                try:
+                    return raw.decode('utf-8')
+                except Exception:
+                    return raw.decode('gbk', 'ignore')
+        except Exception:
+            return ''
+
+    def homeContent(self, filter=False):
+        return {'class': [
+            {'type_id': '1', 'type_name': '电影'},
+            {'type_id': '2', 'type_name': '电视剧'},
+        ], 'list': []}
+
+    def homeVideoContent(self):
+        return {'list': []}
+
+    def categoryContent(self, tid, pg, filter, extend):
+        url = self.BASE + '/list/%s/%s.html' % (tid, pg)
+        html = self._get(url)
+        items = []
+        for m in re.finditer(r'<a\\s[^>]*href="(/detail/\\d+\\.html)"[^>]*title="([^"]+)"', html):
+            items.append({
+                'vod_id': m.group(1),
+                'vod_name': m.group(2),
+                'vod_pic': '',
+            })
+        return {'list': items, 'page': pg, 'pagecount': 999}
+
+    def searchContent(self, key, quick=False, pg='1'):
+        html = self._get(self.BASE + '/search?wd=' + urllib.parse.quote(key))
+        items = []
+        for m in re.finditer(r'<a\\s[^>]*href="(/detail/\\d+\\.html)"[^>]*title="([^"]+)"', html):
+            items.append({'vod_id': m.group(1), 'vod_name': m.group(2)})
+        return {'list': items}
+
+    def detailContent(self, ids):
+        vid = ids[0] if isinstance(ids, list) and ids else str(ids)
+        url = vid if vid.startswith('http') else self.BASE + vid
+        html = self._get(url)
+        name = ''
+        nm = re.search(r'<h1[^>]*>([^<]+)</h1>', html)
+        if nm:
+            name = nm.group(1).strip()
+        eps = []
+        for m in re.finditer(r'<a\\s[^>]*href="([^"]*play[^"]*)"[^>]*>([^<]+)</a>', html):
+            eps.append('%s\$%s' % ((m.group(2) or '').strip(), m.group(1)))
+        return {'list': [{
+            'vod_id': vid, 'vod_name': name, 'vod_pic': '',
+            'vod_play_from': 'web', 'vod_play_url': '#'.join(eps),
+        }]}
+
+    def playerContent(self, flag, vid, vipFlags=None):
+        return {'parse': 0, 'url': vid, 'header': ''}
+''';
+  }
 }
