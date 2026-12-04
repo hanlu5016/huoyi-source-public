@@ -6,6 +6,7 @@ import '../core_bridge.dart' show AppRepository;
 import '../local_store.dart';
 import '../rule_editor_screen.dart';
 import 'auto_source_v2.dart';
+import 'auto_crawler_screen.dart';
 import 'recorder_analyzer.dart';
 import 'recorder_screen.dart';
 import '../import_center.dart';
@@ -96,6 +97,39 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
                 listCount: r.listCount,
               );
             });
+          },
+        ),
+      ),
+    );
+  }
+
+  /// 2026-12-04：自动爬虫——WebView 加载页面，遍历 DOM 分析列表容器。
+  void _openCrawler() {
+    final url = _url.text.trim();
+    if (url.isEmpty) {
+      setState(() => _error = '请先输入源网址');
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => AutoCrawlerScreen(
+          url: url,
+          onResult: (ruleJson, notes) {
+            if (!mounted) return;
+            Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => RuleEditorScreen(
+                  repository: widget.repository,
+                  store: widget.store,
+                  initialRule: ruleJson,
+                  initialBase: url,
+                  initialName: Uri.parse(url).host,
+                ),
+              ),
+            );
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text(notes.join(' · ')), duration: const Duration(seconds: 6)),
+            );
           },
         ),
       ),
@@ -232,6 +266,13 @@ class _AutoSourceScreenState extends State<AutoSourceScreen> {
             onPressed: _openRecorder,
             icon: const Icon(Icons.videocam),
             label: const Text('录制取流（任意网站，点播放抓真实地址）'),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            key: const ValueKey('auto-source-crawler'),
+            onPressed: _openCrawler,
+            icon: const Icon(Icons.check_rounded),
+            label: const Text('自动爬虫分析（遍历 DOM 找列表容器）'),
           ),
           if (_error != null) ...[
             const SizedBox(height: 12),
