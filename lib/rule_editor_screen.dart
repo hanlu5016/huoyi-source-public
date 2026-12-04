@@ -1,3 +1,6 @@
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import 'core_bridge.dart';
@@ -147,6 +150,39 @@ class _RuleEditorScreenState extends State<RuleEditorScreen> {
     }
   }
 
+  /// 2026-12-04：把当前规则导出为文件（.json）。
+  /// XBPQ 规则本来是 JSON，导出后可在脚本工作台/其它工具里用，
+  /// 也可以当备份。保存目录由用户选，同名先删后写（覆盖）。
+  Future<void> _exportToFile() async {
+    final rule = _rule.text.trim();
+    if (rule.isEmpty) {
+      setState(() => _result = '规则为空，无可导出内容');
+      return;
+    }
+    String? dir;
+    try {
+      dir = await FilePicker.getDirectoryPath(dialogTitle: '选择保存目录');
+    } catch (_) {
+      dir = null;
+    }
+    if (!mounted) return;
+    if (dir == null || dir.isEmpty) {
+      setState(() => _result = '未选择目录，已取消导出');
+      return;
+    }
+    final name = _name.text.trim().isEmpty ? 'rule' : _name.text.trim();
+    final safe = name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+    final path = '$dir${Platform.pathSeparator}$safe.json';
+    try {
+      final f = File(path);
+      if (f.existsSync()) f.deleteSync();
+      f.writeAsStringSync(rule);
+      setState(() => _result = '已导出：$path');
+    } catch (e) {
+      setState(() => _result = '导出失败：$e');
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -205,6 +241,12 @@ class _RuleEditorScreenState extends State<RuleEditorScreen> {
                 onPressed: _busy ? null : _saveAsSite,
                 icon: const Icon(Icons.save_rounded),
                 label: const Text('保存为站点'),
+              ),
+              OutlinedButton.icon(
+                key: const ValueKey('rule-export-file'),
+                onPressed: _busy ? null : _exportToFile,
+                icon: const Icon(Icons.save_rounded),
+                label: const Text('导出为文件'),
               ),
             ],
           ),
