@@ -568,12 +568,13 @@ class Spider(BaseSpider):
     def playerContent(self, flag, vid, vipFlags=None):
         return {'parse': 0, 'url': vid, 'header': ''}
 ''';
+  }
 
   /// XBPQ 规则模板（JSON）。改主页url/分类/数组即可；工作台可校验试跑。
   static String xbpqRuleTemplate(String baseUrl) {
     final base = baseUrl.trim().isEmpty ? 'https://example.com/' : baseUrl.trim();
     final withSlash = base.endsWith('/') ? base : '$base/';
-    return const JsonEncoder.withIndent('  ').convert({
+    return JsonEncoder.withIndent("  ").convert({
       '主页url': withSlash,
       '分类': r'全部$1',
       '分类url': '${withSlash}list/{cateId}/{catePg}.html',
@@ -588,6 +589,5 @@ class Spider(BaseSpider):
       '播放标题': r'&&$',
       '播放链接': r'$&&',
     });
-  }
   }
 }
