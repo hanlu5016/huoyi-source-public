@@ -162,16 +162,36 @@ const wcPrelude = `
   if (globalThis.__wcPreludeInstalled) return;
   globalThis.__wcPreludeInstalled = true;
 
+  // 纯 JS base64 编码（不依赖 goja 的 btoa）
+  var _b64enc='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   function b64encode(bytes){
-    var out='';
-    for (var i=0;i<bytes.length;i+=8192){
-      out += String.fromCharCode.apply(null, bytes.subarray(i,i+8192));
+    var out='', i=0, len=bytes.length;
+    for (; i+2<len; i+=3){
+      var n=(bytes[i]<<16)|(bytes[i+1]<<8)|bytes[i+2];
+      out+=_b64enc.charAt((n>>18)&63)+_b64enc.charAt((n>>12)&63)+_b64enc.charAt((n>>6)&63)+_b64enc.charAt(n&63);
     }
-    return btoa(out);
+    if (i<len){
+      var n2=bytes[i]<<16;
+      out+=_b64enc.charAt((n2>>18)&63)+_b64enc.charAt((n2>>12)&63);
+      if (i+1<len){ n2|=bytes[i+1]<<8; out+=_b64enc.charAt((n2>>6)&63); }
+      else out+='=';
+      out+='=';
+    }
+    return out;
   }
+  // 纯 JS base64 解码（不依赖 goja 的 atob，避免 padding/字符差异丢字节）
+  var _b64chars='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   function b64decode(s){
-    var raw=atob(s); var a=new Uint8Array(raw.length);
-    for (var i=0;i<raw.length;i++) a[i]=raw.charCodeAt(i);
+    s = String(s || '').replace(/[-_]/g,function(c){return c==='-'?'+':'/';}).replace(/=+$/,'');
+    var out=[], buf=0, bits=0;
+    for (var i=0;i<s.length;i++){
+      var v=_b64chars.indexOf(s.charAt(i));
+      if (v<0) continue;
+      buf=(buf<<6)|v; bits+=6;
+      if (bits>=8){ bits-=8; out.push((buf>>bits)&0xff); }
+    }
+    var a=new Uint8Array(out.length);
+    for (var j=0;j<out.length;j++) a[j]=out[j];
     return a;
   }
   function toBuf(x){
