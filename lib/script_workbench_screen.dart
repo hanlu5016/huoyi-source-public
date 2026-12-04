@@ -99,8 +99,9 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
               children: [
                 SegmentedButton<ScriptType>(
                   segments: const [
-                    ButtonSegment(value: ScriptType.js, label: Text('JS 蜘蛛')),
-                    ButtonSegment(value: ScriptType.py, label: Text('PY 蜘蛛')),
+                    ButtonSegment(value: ScriptType.js, label: Text('JS')),
+                    ButtonSegment(value: ScriptType.py, label: Text('PY')),
+                    ButtonSegment(value: ScriptType.xbpq, label: Text('XBPQ')),
                   ],
                   selected: {type},
                   onSelectionChanged: (s) => setD(() => type = s.first),
@@ -110,7 +111,7 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
                   controller: nameCtl,
                   decoration: const InputDecoration(
                     labelText: '文件名',
-                    hintText: 'my_spider（自动补 .js/.py）',
+                    hintText: 'my_spider（自动补 .js/.py/.json）',
                     border: OutlineInputBorder(),
                     isDense: true,
                   ),
