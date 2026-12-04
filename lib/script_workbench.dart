@@ -273,14 +273,37 @@ class WorkbenchController {
     final dir = Directory(exportDir);
     if (!dir.existsSync()) dir.createSync(recursive: true);
     final safeName = file.name.replaceAll(RegExp(r'[^a-zA-Z0-9_\.]'), '_');
-    final outPath = '${dir.path}${Platform.pathSeparator}${safeName}.result.json';
+    // 2026-12-04：固定文件名 + 先删旧文件——SAF 授权目录对"覆盖
+    // 已存在文件"报 errno 13，但删除通常放行；删掉旧的再写等于新建。
+    final outPath = '${dir.path}${Platform.pathSeparator}$safeName.result.json';
+    final target = File(outPath);
+    if (target.existsSync()) {
+      try {
+        target.deleteSync();
+      } catch (_) {
+        // 删除也被拒（极少见）：降级用时间戳文件名，保证导出成功。
+        final ts = DateTime.now().millisecondsSinceEpoch;
+        final altPath =
+            '${dir.path}${Platform.pathSeparator}$safeName.$ts.result.json';
+        return _writePayload(altPath, file, script, results);
+      }
+    }
+    return _writePayload(outPath, file, script, results);
+  }
+
+  String _writePayload(
+    String outPath,
+    SourceFile file,
+    String script,
+    List<StepResult> results,
+  ) {
     final payload = {
       'sourceFile': file.path,
       'sourceName': file.name,
       'type': file.type.name,
       'script': script,
       'exportedAt': DateTime.now().toIso8601String(),
-      'results': results.map((r) => r.toJson()).toList(),
+      'results': [for (final r in results) r.toJson()],
     };
     File(outPath).writeAsStringSync(
       const JsonEncoder.withIndent('  ').convert(payload),
