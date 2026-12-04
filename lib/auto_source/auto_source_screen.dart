@@ -6,7 +6,7 @@ import '../core_bridge.dart' show AppRepository;
 import '../local_store.dart';
 import '../rule_editor_screen.dart';
 import 'auto_source_v2.dart';
-import 'auto_crawler_screen.dart';
+import '../auto_crawler_screen.dart';
 import 'recorder_analyzer.dart';
 import 'recorder_screen.dart';
 import '../import_center.dart';
