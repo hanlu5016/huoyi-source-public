@@ -96,10 +96,16 @@ class WorkbenchController {
   String? get exportDir => _exportDir;
 
   /// 弹出目录选择器，设置导出目录。
+  /// 返回 null 表示用户取消；选择器抛错时也返回 null（调用方回退固定目录）。
   Future<String?> pickExportDir() async {
-    final dir = await FilePicker.getDirectoryPath(dialogTitle: '选择结果导出目录');
-    if (dir != null && dir.isNotEmpty) _exportDir = dir;
-    return _exportDir;
+    try {
+      final dir = await FilePicker.getDirectoryPath(dialogTitle: '选择结果导出目录');
+      if (dir != null && dir.isNotEmpty) _exportDir = dir;
+      return _exportDir;
+    } catch (_) {
+      // 目录选择器不可用（部分 ROM/定制 file_picker 会静默失败）
+      return null;
+    }
   }
 
   /// 列出文件夹里的 .js/.py 文件
