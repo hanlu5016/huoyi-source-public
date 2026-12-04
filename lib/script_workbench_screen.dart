@@ -82,6 +82,105 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
     }
   }
 
+  /// 2026-12-04：新建脚本——选类型、填名字和基础 URL，生成模板文件。
+  Future<void> _newScript() async {
+    final nameCtl = TextEditingController(text: 'my_spider');
+    final baseCtl = TextEditingController(text: 'https://');
+    var type = ScriptType.js;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx2, setD) => AlertDialog(
+          title: const Text('新建脚本'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SegmentedButton<ScriptType>(
+                  segments: const [
+                    ButtonSegment(value: ScriptType.js, label: Text('JS 蜘蛛')),
+                    ButtonSegment(value: ScriptType.py, label: Text('PY 蜘蛛')),
+                  ],
+                  selected: {type},
+                  onSelectionChanged: (s) => setD(() => type = s.first),
+                ),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: nameCtl,
+                  decoration: const InputDecoration(
+                    labelText: '文件名',
+                    hintText: 'my_spider（自动补 .js/.py）',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: baseCtl,
+                  decoration: const InputDecoration(
+                    labelText: '站点基础 URL',
+                    hintText: 'https://example.com',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  _ctrl.exportDir != null
+                      ? '保存到：${_ctrl.exportDir}'
+                      : '保存到：未选目录（会提示选择）',
+                  style: TextStyle(
+                      fontSize: 11,
+                      color: Theme.of(ctx2).colorScheme.onSurfaceVariant),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('创建')),
+          ],
+        ),
+      ),
+    );
+    if (ok != true || !mounted) {
+      nameCtl.dispose();
+      baseCtl.dispose();
+      return;
+    }
+    final name = nameCtl.text.trim();
+    final base = baseCtl.text.trim();
+    nameCtl.dispose();
+    baseCtl.dispose();
+    // 没设导出目录就先让用户选一个
+    var dir = _ctrl.exportDir;
+    if (dir == null || dir.isEmpty) {
+      try {
+        dir = await _ctrl.pickExportDir();
+      } catch (_) {
+        dir = null;
+      }
+      if (!mounted) return;
+      if (dir == null || dir.isEmpty) {
+        _snack('未选择保存目录，已取消');
+        return;
+      }
+    }
+    try {
+      final f = _ctrl.createScript(
+        type: type, name: name, baseUrl: base, dir: dir,
+      );
+      setState(() {
+        _files = _ctrl.listFiles();
+      });
+      _openFile(f);
+      _snack('已创建 ${f.name}');
+    } catch (e) {
+      _snack('创建失败：$e');
+    }
+  }
+
   void _openFile(SourceFile f) {
     setState(() {
       _current = f;
@@ -233,6 +332,13 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
                 onPressed: _pickFiles,
                 icon: const Icon(Icons.code, size: 18),
                 label: const Text('选文件'),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                key: const ValueKey('wb-new'),
+                onPressed: _newScript,
+                icon: const Icon(Icons.add, size: 18),
+                label: const Text('新建'),
               ),
               const SizedBox(width: 8),
               OutlinedButton.icon(
