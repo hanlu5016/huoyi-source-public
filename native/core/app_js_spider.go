@@ -363,7 +363,13 @@ func (c *jsSpiderCtx) jsReq(call goja.FunctionCall) goja.Value {
 	}
 	status, headers, data, err := c.jsDoFetch(req)
 	if err != nil {
-		return c.jsResponseObject(0, map[string]string{}, nil, 0)
+		// 2026-12-04：网络错误不再静默吞掉——错误文案放进响应的
+		// error 字段（code 仍为 0），脚本可读 err.error 定位问题。
+		resp := c.jsResponseObject(0, map[string]string{}, nil, 0)
+		if obj, ok := resp.(*goja.Object); ok {
+			_ = obj.Set("error", err.Error())
+		}
+		return resp
 	}
 	return c.jsResponseObject(status, headers, data, req.buffer)
 }
