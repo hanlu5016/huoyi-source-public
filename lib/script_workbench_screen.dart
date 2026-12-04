@@ -145,31 +145,55 @@ class _ScriptWorkbenchScreenState extends State<ScriptWorkbenchScreen>
   Future<void> _exportResults() async {
     final f = _current;
     if (f == null || _results.isEmpty) return;
-    String dir;
-    try {
-      final picked = await _ctrl.pickExportDir();
-      if (picked != null && picked.isNotEmpty) {
-        dir = picked;
-      } else {
-        // 选择器不可用或用户取消：回退到 App 下载目录（确定可写）
-        dir = await widget.repository.downloadDirectory();
-        if (!mounted) return;
-        final ok = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('导出到下载目录？'),
-            content: Text('目录选择器不可用或已取消。\n将导出到：\n$dir'),
-            actions: [
-              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-              FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('导出')),
-            ],
+    // 2026-12-04：SAF 目录选择器在部分 ROM 上会卡住不弹——
+    // 先用对话框让用户选路径方式，SAF 只在用户明确要求时才调用。
+    String? dir;
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('导出结果'),
+        content: const Text('选择导出位置：'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'download'),
+            child: const Text('下载目录（推荐）'),
           ),
-        );
-        if (ok != true) return;
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'pick'),
+            child: const Text('自选目录'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, null),
+            child: const Text('取消'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    if (choice == null) return; // 取消
+    if (choice == 'pick') {
+      try {
+        dir = await _ctrl.pickExportDir();
+      } catch (_) {
+        dir = null;
       }
-    } catch (_) {
-      _snack('选择导出目录失败');
-      return;
+      if (!mounted) return;
+      if (dir == null || dir.isEmpty) {
+        _snack('未选择目录，已取消导出');
+        return;
+      }
+    } else {
+      try {
+        dir = await widget.repository.downloadDirectory();
+      } catch (_) {
+        _snack('取下载目录失败');
+        return;
+      }
+      if (!mounted) return;
+      if (dir.isEmpty) {
+        _snack('下载目录不可用');
+        return;
+      }
     }
     try {
       final path = await _ctrl.exportResults(
