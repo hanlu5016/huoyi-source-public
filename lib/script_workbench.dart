@@ -10,7 +10,7 @@ import '../py_bridge.dart' show PyBridge;
 /// 支持编辑、分步执行、结果导出（供 AI 读取）。
 /// 2026-12-03 完整版。
 
-enum ScriptType { js, py }
+enum ScriptType { js, py, xbpq }
 
 class SourceFile {
   SourceFile({required this.path, required this.type, required this.name});
@@ -18,7 +18,11 @@ class SourceFile {
   final ScriptType type;
   final String name;
 
-  String get ext => type == ScriptType.js ? '.js' : '.py';
+  String get ext => switch (type) {
+    ScriptType.js => '.js',
+    ScriptType.py => '.py',
+    ScriptType.xbpq => '.json',
+  };
 }
 
 class StepResult {
@@ -67,7 +71,7 @@ class WorkbenchController {
     // SAF 选择器在部分 ROM 上可能卡住不弹——加超时防"点了没反应"。
     final files = await FilePicker.pickFiles(
       type: FileType.custom,
-      allowedExtensions: ['js', 'py'],
+      allowedExtensions: ['js', 'py', 'json'],
     ).timeout(const Duration(seconds: 15), onTimeout: () => const <PlatformFile>[]);
     if (files == null || files.isEmpty) return const [];
     final out = <SourceFile>[];
@@ -76,11 +80,10 @@ class WorkbenchController {
       if (p == null || p.isEmpty) continue;
       if (!File(p).existsSync()) continue; // URI 不是真实路径则跳过
       final lower = p.toLowerCase();
-      out.add(SourceFile(
-        path: p,
-        type: lower.endsWith('.py') ? ScriptType.py : ScriptType.js,
-        name: f.name,
-      ));
+      final t2 = lower.endsWith('.py')
+          ? ScriptType.py
+          : (lower.endsWith('.json') ? ScriptType.xbpq : ScriptType.js);
+      out.add(SourceFile(path: p, type: t2, name: f.name));
     }
     _pickedFiles = out;
     if (out.isNotEmpty) {
@@ -127,6 +130,9 @@ class WorkbenchController {
         } else if (lower.endsWith('.py')) {
           out.add(SourceFile(path: f.path, type: ScriptType.py,
               name: f.uri.pathSegments.last));
+        } else if (lower.endsWith('.json')) {
+          out.add(SourceFile(path: f.path, type: ScriptType.xbpq,
+              name: f.uri.pathSegments.last));
         }
       }
     } catch (_) {
@@ -154,6 +160,24 @@ class WorkbenchController {
     final sw = DateTime.now();
     try {
       Map<String, dynamic> result;
+      if (file.type == ScriptType.xbpq) {
+        // XBPQ 规则：用规则引擎试跑（previewCustomRule 抓一页列表）
+        final items = await repository.previewCustomRule(
+          name: file.name.replaceAll(RegExp(r'\.json$'), ''),
+          base: '',
+          rule: script,
+          kind: '',
+        );
+        final elapsed = DateTime.now().difference(sw).inMilliseconds;
+        return StepResult(
+          step: step,
+          ok: items.isNotEmpty,
+          raw: const JsonEncoder.withIndent('  ').convert(items),
+          parsed: items,
+          error: items.isEmpty ? '规则试跑未取到条目（检查分类url/数组锚点）' : '',
+          elapsedMs: elapsed,
+        );
+      }
       if (file.type == ScriptType.js) {
         final op = switch (step) {
           'play' => 'player',
@@ -233,6 +257,19 @@ class WorkbenchController {
 
   /// 校验脚本：JS 用工作台静态校验，PY 用 PyBridge.validate。
   Future<({bool ok, String message})> validate(SourceFile file, String script) async {
+    if (file.type == ScriptType.xbpq) {
+      try {
+        final r = await repository.validateCustomRule(
+          name: file.name.replaceAll(RegExp(r'\.json$'), ''),
+          base: '',
+          rule: script,
+          kind: '',
+        );
+        return (ok: true, message: 'XBPQ 规则校验通过：${r['name'] ?? ''}');
+      } catch (e) {
+        return (ok: false, message: '规则校验失败：$e');
+      }
+    }
     if (file.type == ScriptType.py) {
       try {
         final v = await PyBridge.validate(script);
@@ -327,15 +364,21 @@ class WorkbenchController {
     if (!d.existsSync()) d.createSync(recursive: true);
     var safe = name.trim().isEmpty ? '新源' : name.trim();
     safe = safe.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
-    final ext = type == ScriptType.js ? '.js' : '.py';
+    final ext = switch (type) {
+      ScriptType.js => '.js',
+      ScriptType.py => '.py',
+      ScriptType.xbpq => '.json',
+    };
     if (!safe.toLowerCase().endsWith(ext)) safe += ext;
     final f = File('${d.path}${Platform.pathSeparator}$safe');
     if (f.existsSync()) {
       throw StateError('文件已存在：$safe');
     }
-    final content = type == ScriptType.js
-        ? jsSpiderTemplate(baseUrl)
-        : pySpiderTemplate(baseUrl);
+    final content = switch (type) {
+      ScriptType.js => jsSpiderTemplate(baseUrl),
+      ScriptType.py => pySpiderTemplate(baseUrl),
+      ScriptType.xbpq => xbpqRuleTemplate(baseUrl),
+    };
     f.writeAsStringSync(content);
     final sf = SourceFile(path: f.path, type: type,
         name: f.uri.pathSegments.last);
@@ -525,5 +568,26 @@ class Spider(BaseSpider):
     def playerContent(self, flag, vid, vipFlags=None):
         return {'parse': 0, 'url': vid, 'header': ''}
 ''';
+
+  /// XBPQ 规则模板（JSON）。改主页url/分类/数组即可；工作台可校验试跑。
+  static String xbpqRuleTemplate(String baseUrl) {
+    final base = baseUrl.trim().isEmpty ? 'https://example.com/' : baseUrl.trim();
+    final withSlash = base.endsWith('/') ? base : '$base/';
+    return const JsonEncoder.withIndent('  ').convert({
+      '主页url': withSlash,
+      '分类': r'全部$1',
+      '分类url': '${withSlash}list/{cateId}/{catePg}.html',
+      '数组': r'class="item"&&</a>||<li&&</li>',
+      '标题': r'title="&&"',
+      '链接': r'href="&&"',
+      '图片': r'data-original="&&"||data-src="&&"||src="&&"',
+      '副标题': r'class="note">&&</div>',
+      '详情url': '${withSlash}detail/{id}.html',
+      '播放数组': r"mac_url='&&'||<li&&</li>",
+      '播放列表': '#',
+      '播放标题': r'&&$',
+      '播放链接': r'$&&',
+    });
+  }
   }
 }
