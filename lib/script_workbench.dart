@@ -64,10 +64,11 @@ class WorkbenchController {
   /// 直接选脚本文件（多选）——绕开目录选择返回 URI 的问题。
   /// 返回加入的文件列表（复制路径到内部记录，folder 设为文件所在目录）。
   Future<List<SourceFile>> pickFiles() async {
+    // SAF 选择器在部分 ROM 上可能卡住不弹——加超时防"点了没反应"。
     final files = await FilePicker.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['js', 'py'],
-    );
+    ).timeout(const Duration(seconds: 15), onTimeout: () => const <PlatformFile>[]);
     if (files == null || files.isEmpty) return const [];
     final out = <SourceFile>[];
     for (final f in files) {
